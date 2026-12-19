@@ -38,7 +38,6 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.plus
-import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeContentPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
@@ -58,7 +57,9 @@ import androidx.compose.material3.FloatingToolbarDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.IconButtonDefaults.IconButtonWidthOption
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -156,6 +157,7 @@ import com.arn.scrobble.api.UserCached
 import com.arn.scrobble.charts.TimePeriodSelectorRow
 import com.arn.scrobble.icons.ArrowBackAutoMirrored
 import com.arn.scrobble.icons.Close
+import com.arn.scrobble.icons.Fullscreen
 import com.arn.scrobble.icons.Icons
 import com.arn.scrobble.icons.Minimize
 import com.arn.scrobble.icons.Search
@@ -170,6 +172,7 @@ import com.arn.scrobble.navigation.PanoNavGraph
 import com.arn.scrobble.navigation.PanoNavigationType
 import com.arn.scrobble.navigation.PanoRoute
 import com.arn.scrobble.navigation.PanoTab
+import com.arn.scrobble.navigation.PanoTab.Scrobbles.ScrobblesSubTabType
 import com.arn.scrobble.navigation.PanoTab.Subtab
 import com.arn.scrobble.navigation.ProfileDialogContent
 import com.arn.scrobble.navigation.ProfilePopup
@@ -187,9 +190,7 @@ import com.arn.scrobble.ui.PanoSnackbarVisuals
 import com.arn.scrobble.ui.PanoToggleButtonGroup
 import com.arn.scrobble.ui.PanoToggleButtonsMode
 import com.arn.scrobble.ui.horizontalOverscanPadding
-import com.arn.scrobble.ui.makeOpaque
 import com.arn.scrobble.ui.verticalOverscanPadding
-import com.arn.scrobble.updates.runUpdateAction
 import com.arn.scrobble.utils.LocaleUtils
 import com.arn.scrobble.utils.PlatformStuff
 import com.arn.scrobble.utils.Stuff
@@ -210,6 +211,7 @@ import pano_scrobbler.composeapp.generated.resources.back
 import pano_scrobbler.composeapp.generated.resources.close
 import pano_scrobbler.composeapp.generated.resources.delete
 import pano_scrobbler.composeapp.generated.resources.download
+import pano_scrobbler.composeapp.generated.resources.expand
 import pano_scrobbler.composeapp.generated.resources.minimize
 import pano_scrobbler.composeapp.generated.resources.reload
 import pano_scrobbler.composeapp.generated.resources.update_available
@@ -222,7 +224,7 @@ fun PanoAppContent(
     draggableWrapper: (@Composable (content: @Composable (windowTitleActions: WindowTitleActions) -> Unit) -> Unit)? = null,
     onCloseLastDialog: (() -> Unit)? = null,
     fallbackNavigationType: PanoNavigationType? = null,
-    viewModel: MainViewModel = viewModel { MainViewModel() },
+    viewModel: MainViewModel = viewModel { MainViewModel(onCloseLastDialog == null) },
 ) {
     val isDialogActivity = onCloseLastDialog != null
     val sizeClass = currentWindowAdaptiveInfoV2().windowSizeClass
@@ -492,7 +494,7 @@ fun PanoAppContent(
                 )
 
                 if (result == SnackbarResult.ActionPerformed) {
-                    runUpdateAction(it)
+                    it.action()
                 }
             }
     }
@@ -548,6 +550,9 @@ fun PanoAppContent(
             LocalNavigationType provides navigationType,
             LocalModalShownTracker provides modalShownCount,
         ) {
+            val showBottomBar =
+                navigationType == PanoNavigationType.BOTTOM_NAVIGATION && tabData != null && currentUser != null
+
             Scaffold(
                 containerColor = if (transparentScaffold)
                     Color.Transparent
@@ -559,7 +564,7 @@ fun PanoAppContent(
                     .pullToRefresh(
                         state = pullToRefreshState,
                         isRefreshing = pullToRefreshStateForHomePager.values.any { it == PanoPullToRefreshStateForTab.Refreshing },
-                        enabled = (!PlatformStuff.isDesktop && !PlatformStuff.isTv) && !pullToRefreshStateForHomePager.values.all { it == PanoPullToRefreshStateForTab.Disabled },
+                        enabled = PlatformStuff.touchMode && !pullToRefreshStateForHomePager.values.all { it == PanoPullToRefreshStateForTab.Disabled },
                         onRefresh = {
                             // find the right tab
                             pullToRefreshStateForHomePager.entries
@@ -587,11 +592,19 @@ fun PanoAppContent(
                                     title
                                 )
 
-                                subTabData != null -> TitleContent.SubTabs(
-                                    subTabData.subTabs,
-                                    selectedSubTabId,
-                                    title
-                                )
+                                subTabData != null ->
+                                    TitleContent.SubTabs(
+                                        remember(subTabData) {
+                                            subTabData.subTabs.filterNot {
+                                                if (PlatformStuff.touchMode)
+                                                    it.id == ScrobblesSubTabType.REFRESH.ordinal
+                                                else
+                                                    false
+                                            }
+                                        },
+                                        selectedSubTabId,
+                                        title
+                                    )
 
                                 hasTimePeriods && lastTimePeriodDataResult != null ->
                                     TitleContent.TimePeriods(lastTimePeriodDataResult!!)
@@ -616,9 +629,6 @@ fun PanoAppContent(
                         topAppBar(null)
                 },
                 bottomBar = {
-                    val showBottomBar =
-                        navigationType == PanoNavigationType.BOTTOM_NAVIGATION && tabData != null && currentUser != null
-
                     AnimatedVisibility(
                         visible = showBottomBar,
                         enter = fadeIn() + expandVertically(expandFrom = Alignment.Top) + slideInVertically { it / 2 },
@@ -706,8 +716,11 @@ fun PanoAppContent(
                     LocalNavDestBackground provides MaterialTheme.colorScheme.background
                         .let { if (transparentScaffold || it.alpha == 1f) it else Color.Transparent }
                 ) {
-                    val topPadding =
-                        PaddingValues(top = innerPadding.calculateTopPadding())
+                    // don't draw behind the top and bottom bars
+                    val navHostPadding = PaddingValues(
+                        top = innerPadding.calculateTopPadding(),
+                        bottom = if (showBottomBar) innerPadding.calculateBottomPadding() else 0.dp
+                    )
 
                     val navContentFocusRequester = remember { FocusRequester() }
 
@@ -757,8 +770,8 @@ fun PanoAppContent(
                                 user = if (!transparentScaffold) currentUser else null,
                                 containerColor = if (transparentScaffold && currentPanoRoute !is PanoRoute.Blank) Color.Unspecified else Color.Transparent,
                                 modifier = Modifier
-                                    .padding(topPadding)
-                                    .consumeWindowInsets(topPadding)
+                                    .padding(navHostPadding)
+                                    .consumeWindowInsets(navHostPadding)
                                     .onGloballyPositioned {
                                         navRailWidth = with(density) { it.size.width.toDp() }
                                     }
@@ -864,8 +877,8 @@ fun PanoAppContent(
                             ),
                             modifier = Modifier
                                 .widthIn(max = 960.dp)
-                                .padding(topPadding)
-                                .consumeWindowInsets(topPadding)
+                                .padding(navHostPadding)
+                                .consumeWindowInsets(navHostPadding)
                                 .focusRequester(navContentFocusRequester)
                                 .focusGroup(),
                         )
@@ -1030,43 +1043,48 @@ private fun PanoTopAppBar(
     fun RowScope.ActionsContent() {
         if (windowTitleActions != null) {
             // show manual minimize, maximize, close buttons
-
-            val iconModifier = Modifier
-                .requiredSize(IconButtonDefaults.smallContainerSize())
-                .pointerHoverIcon(PointerIcon.Default)
-                .align(Alignment.Top)
-
-            IconButton(
-                shapes = IconButtonDefaults.shapes(),
-                onClick = windowTitleActions::minimize,
-                modifier = iconModifier
+            Row(
+                modifier = Modifier
+                    .align(Alignment.Top)
+                    .pointerHoverIcon(PointerIcon.Default)
             ) {
-                Icon(
-                    imageVector = Icons.Minimize,
-                    contentDescription = stringResource(Res.string.minimize),
-                )
-            }
+                CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) { // removes padding between IconButtons
+                    val iconModifier = Modifier
+                        .size(IconButtonDefaults.smallContainerSize(IconButtonWidthOption.Narrow))
+                    val iconShapes = IconButtonDefaults.shapes()
+                    IconButton(
+                        shapes = iconShapes,
+                        onClick = windowTitleActions::minimize,
+                        modifier = iconModifier
+                    ) {
+                        Icon(
+                            imageVector = Icons.Minimize,
+                            contentDescription = stringResource(Res.string.minimize),
+                        )
+                    }
 
-//            IconButton(
-//                shapes = IconButtonDefaults.shapes(),
-//                onClick = windowTitleActions::maximizeRestore,
-//                modifier = iconModifier
-//            ) {
-//                Icon(
-//                    imageVector = Icons.Fullscreen,
-//                    contentDescription = stringResource(Res.string.expand)
-//                )
-//            }
+                    IconButton(
+                        shapes = iconShapes,
+                        onClick = windowTitleActions::maximizeRestore,
+                        modifier = iconModifier
+                    ) {
+                        Icon(
+                            imageVector = Icons.Fullscreen,
+                            contentDescription = stringResource(Res.string.expand)
+                        )
+                    }
 
-            IconButton(
-                shapes = IconButtonDefaults.shapes(),
-                onClick = windowTitleActions::close,
-                modifier = iconModifier
-            ) {
-                Icon(
-                    imageVector = Icons.Close,
-                    contentDescription = stringResource(Res.string.close)
-                )
+                    IconButton(
+                        shapes = iconShapes,
+                        onClick = windowTitleActions::close,
+                        modifier = iconModifier
+                    ) {
+                        Icon(
+                            imageVector = Icons.Close,
+                            contentDescription = stringResource(Res.string.close)
+                        )
+                    }
+                }
             }
         }
     }
@@ -1109,6 +1127,7 @@ private fun PanoTopAppBar(
                     is TitleContent.Search -> {
                         var isEditable by rememberSaveable { mutableStateOf(!PlatformStuff.isTv) }
                         val ime = LocalSoftwareKeyboardController.current
+                        val surfaceAlpha = LocalThemeAttributes.current.surfaceAlpha
 
                         TextField(
                             state = titleContent.searchState,
@@ -1117,8 +1136,12 @@ private fun PanoTopAppBar(
                             readOnly = !isEditable,
                             textStyle = outerTextStyle,
                             colors = TextFieldDefaults.tonalColors().copy(
-                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest.copy(
+                                    alpha = surfaceAlpha
+                                ),
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(
+                                    alpha = surfaceAlpha
+                                ),
                             ),
                             placeholder = {
                                 TitleText(
@@ -1427,8 +1450,13 @@ private fun PanoBottomNavigationBar(
     user: UserCached?,
 ) {
     val hasProfileButton = user != null
-
-    val containerColor = ShortNavigationBarDefaults.containerColor.makeOpaque()
+    val alpha = LocalThemeAttributes.current.alpha
+    val containerColor = ShortNavigationBarDefaults.containerColor.let {
+        if (alpha < 1)
+            it.copy(alpha = alpha)
+        else
+            it
+    }
 
     ShortNavigationBar(
         containerColor = containerColor,
@@ -1503,14 +1531,7 @@ private fun PanoBottomAppBar(
 ) {
     val hasProfileButton = user != null
 
-    val colors = FloatingToolbarDefaults.standardFloatingToolbarColors().let {
-        if (it.toolbarContainerColor.alpha == 1f)
-            it
-        else
-            it.copy(
-                toolbarContainerColor = it.toolbarContainerColor.makeOpaque()
-            )
-    }
+    val colors = FloatingToolbarDefaults.standardFloatingToolbarColors()
 
     val shadowColor = if (LocalThemeAttributes.current.isDark)
         Color.Gray

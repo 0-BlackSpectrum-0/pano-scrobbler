@@ -33,10 +33,6 @@ actual val VariantStuff = object : VariantStuffInterface {
         lastCheckTime = flowOf(-1L),
         setLastCheckTime = { }
     )
-
-    override val githubApiUrl: String =
-        "https://api.github.com/repos/kawaiiDango/pano-scrobbler/releases/latest"
-
     init {
         Stuff.appScope.launch {
             PlatformStuff.mainPrefs.data

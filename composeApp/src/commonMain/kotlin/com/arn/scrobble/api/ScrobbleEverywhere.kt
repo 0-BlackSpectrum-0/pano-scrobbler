@@ -2,12 +2,11 @@ package com.arn.scrobble.api
 
 import androidx.collection.LruCache
 import co.touchlab.kermit.Logger
-import com.arn.scrobble.api.deezer.DeezerTrack
 import com.arn.scrobble.api.lastfm.Album
 import com.arn.scrobble.api.lastfm.Artist
+import com.arn.scrobble.api.lastfm.FULL_ARTIST_CREDIT_TAG
 import com.arn.scrobble.api.lastfm.ScrobbleData
 import com.arn.scrobble.api.lastfm.Track
-import com.arn.scrobble.api.steelseries.SteelSeriesReceiverServer
 import com.arn.scrobble.db.BlockPlayerAction
 import com.arn.scrobble.db.BlockedMetadataDao.Companion.getBlockedEntry
 import com.arn.scrobble.db.PanoDb
@@ -15,10 +14,12 @@ import com.arn.scrobble.db.RegexEditsDao
 import com.arn.scrobble.db.ScrobbleSource
 import com.arn.scrobble.db.SeenTrackAlbumAssociation
 import com.arn.scrobble.db.SimpleEditsDao.Companion.findAndPerformEdit
+import com.arn.scrobble.discordrpc.CoverUploader
 import com.arn.scrobble.edits.RegexPreset
 import com.arn.scrobble.edits.RegexPresets
 import com.arn.scrobble.edits.TitleParseException
 import com.arn.scrobble.imageloader.StarMapper
+import com.arn.scrobble.pref.MainPrefs
 import com.arn.scrobble.utils.FirstArtistExtractor
 import com.arn.scrobble.utils.PlatformStuff
 import com.arn.scrobble.utils.Stuff
@@ -28,9 +29,10 @@ import com.arn.scrobble.work.PendingScrobblesWork
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 
 data class PreprocessResult(
@@ -66,25 +68,27 @@ data class AdditionalMetadataResult(
 }
 
 object ScrobbleEverywhere {
-    private val deezerTracksCache = LruCache<String, DeezerTrack>(50)
+    private val altSourceAlbumsCache = LruCache<String, AlbumItem>(50)
     private val lastfmAlbumsCache = LruCache<String, Album>(50)
     private var artistWithDelimitersMaxId: Int? = null
 
-    private val fetchAdditionalMetadataTimestamps = ArrayDeque<Long>()
-    private val fetchAdditionalMetadataMutex = Mutex()
+    private class RateLimiter(private val maxRequests: Int, private val window: Duration) {
+        private val timestamps = ArrayDeque<TimeMark>()
 
-    private suspend fun throttledRequest(): Boolean {
-        // was still getting java.util.NoSuchElementException: ArrayDeque is empty, so use lock
-        return fetchAdditionalMetadataMutex.withLock {
-            val now = System.currentTimeMillis()
-            // Remove timestamps older than n seconds
-            while (now - (fetchAdditionalMetadataTimestamps.firstOrNull() ?: now) > 1 * 60_000) {
-                fetchAdditionalMetadataTimestamps.removeFirstOrNull()
+        @Synchronized
+        fun tryAcquire(): Boolean {
+            if (timestamps.size == maxRequests) {
+                if (timestamps.first().elapsedNow() < window)
+                    return false
+                timestamps.removeFirst()
             }
-            val can = fetchAdditionalMetadataTimestamps.size < 2
-            fetchAdditionalMetadataTimestamps.addLast(System.currentTimeMillis())
+            timestamps.addLast(TimeSource.Monotonic.markNow())
+            return true
+        }
 
-            can
+        companion object {
+            val nowPlaying = RateLimiter(2, 10.seconds)
+            val altMetadata = RateLimiter(4, 60.seconds)
         }
     }
 
@@ -112,7 +116,7 @@ object ScrobbleEverywhere {
         var fetchAlbumValue = false
 
         PanoDb.db.getSimpleEditsDao().findAndPerformEdit(scrobbleData)
-            ?.also { (newScrobbleData, _continueMatching) ->
+            ?.also { [newScrobbleData, _continueMatching] ->
                 scrobbleData = newScrobbleData
                 userEditsApplied = true
                 continueMatching = _continueMatching
@@ -141,7 +145,7 @@ object ScrobbleEverywhere {
 
         if (continueMatching) {
             PanoDb.db.getSimpleEditsDao().findAndPerformEdit(scrobbleData)
-                ?.also { (newScrobbleData, _continueMatching) ->
+                ?.also { [newScrobbleData, _continueMatching] ->
                     scrobbleData = newScrobbleData
                     userEditsApplied = true
                     continueMatching = _continueMatching
@@ -160,7 +164,7 @@ object ScrobbleEverywhere {
                     scrobbleData = presetsResult.scrobbleData
                     presetsApplied = true
                 }
-            } catch (e: TitleParseException) {
+            } catch (_: TitleParseException) {
                 titleParseFailed = true
             }
 
@@ -194,6 +198,10 @@ object ScrobbleEverywhere {
 
                 scrobbleData = scrobbleData.copy(
                     artist = firstArtist,
+                    extraTags = if (firstArtist != scrobbleData.artist)
+                        scrobbleData.extraTags + (FULL_ARTIST_CREDIT_TAG to scrobbleData.artist)
+                    else
+                        scrobbleData.extraTags,
                     albumArtist = if (scrobbleData.albumArtist == scrobbleData.artist && firstArtist != scrobbleData.artist)
                         firstArtist
                     else
@@ -225,7 +233,14 @@ object ScrobbleEverywhere {
         val preprocessResult2 =
             if (!preprocessResult.userEditsApplied && preprocessResult.presetsApplied) {
                 // don't try to parse title again here
-                performEditsAndBlocks(preprocessResult.scrobbleData, trackUrlDomain, false)
+                val edited =
+                    performEditsAndBlocks(preprocessResult.scrobbleData, trackUrlDomain, false)
+                if (edited.scrobbleData.artist == preprocessResult.scrobbleData.artist) edited
+                else edited.copy(
+                    scrobbleData = edited.scrobbleData.copy(
+                        extraTags = edited.scrobbleData.extraTags - FULL_ARTIST_CREDIT_TAG,
+                    )
+                )
             } else {
                 preprocessResult
             }
@@ -244,12 +259,10 @@ object ScrobbleEverywhere {
             preprocessResult2
     }
 
-    suspend fun fetchMissingMetadata(
-        scrobbleData: ScrobbleData,
-        canRequest: suspend () -> Boolean = ::throttledRequest,
-    ): AdditionalMetadataResult {
+    suspend fun fetchMissingMetadata(scrobbleData: ScrobbleData): AdditionalMetadataResult {
         when {
-            PlatformStuff.mainPrefs.data.map { it.deezerApi }.first() && (
+            scrobbleData.album.isNullOrEmpty() &&
+                    PlatformStuff.mainPrefs.data.map { it.deezerApi }.first() && (
                     scrobbleData.appId == Stuff.PACKAGE_DEEZER_WIN ||
                             scrobbleData.appId == Stuff.PACKAGE_DEEZER_WIN_EXE ||
                             scrobbleData.appId.equals(
@@ -257,26 +270,23 @@ object ScrobbleEverywhere {
                                 ignoreCase = true
                             )
                     ) -> {
-                return fetchFromDeezer(scrobbleData)
-            }
-
-            PlatformStuff.mainPrefs.data.map { it.tidalSteelSeriesApi }.first() && (
-                    scrobbleData.appId == Stuff.PACKAGE_TIDAL_WIN ||
-                            scrobbleData.appId == Stuff.PACKAGE_TIDAL_WIN_EXE ||
-                            scrobbleData.appId.equals(
-                                Stuff.PACKAGE_TIDAL_WIN_STORE,
-                                ignoreCase = true
-                            )
-                    ) -> {
-
-                return SteelSeriesReceiverServer.getAdditionalData(scrobbleData)
+                return fetchAlbumFromAltSource(
+                    requester = Requesters.getAltMetadataRequester(MetadataLookupEntity.Source.deezer),
+                    scrobbleData = scrobbleData
+                )
             }
         }
 
         return AdditionalMetadataResult.Empty
     }
 
-    suspend fun nowPlaying(scrobbleData: ScrobbleData): Map<Scrobblable, Result<ScrobbleResult>> {
+    suspend fun nowPlaying(
+        scrobbleData: ScrobbleData,
+        canRequest: () -> Boolean = RateLimiter.nowPlaying::tryAcquire,
+    ): Map<Scrobblable, Result<ScrobbleResult>> {
+        if (!canRequest())
+            return emptyMap()
+
         return Scrobblables.all
             .filter { it.userAccount.canScrobble }
             .mapConcurrently(5) {
@@ -318,7 +328,7 @@ object ScrobbleEverywhere {
                 scrobblelables.map { it.userAccount.type }
             else
                 scrobbleResults
-                    .mapNotNull { (scrobblable, result) ->
+                    .mapNotNull { [scrobblable, result] ->
                         if (!result.isSuccess) scrobblable.userAccount.type else null
                     }
 
@@ -345,21 +355,20 @@ object ScrobbleEverywhere {
         }
     }
 
-    suspend fun loveOrUnlove(track: Track, love: Boolean) {
-        if (track.artist.name.isEmpty() || track.name.isEmpty())
+    suspend fun loveOrUnlove(scrobbleData: ScrobbleData, love: Boolean) {
+        if (scrobbleData.artist.isEmpty() || scrobbleData.track.isEmpty())
             return
-
 
         // update the cache
         PanoDb.db.getSeenEntitiesDao()
             .saveLovedTracks(
                 listOf(
-                    track.copy(userloved = love)
+                    scrobbleData.toTrack().copy(userloved = love)
                 )
             )
 
         val dao = PanoDb.db.getPendingScrobblesDao()
-        val pl = dao.findLoved(track.artist.name, track.name)
+        val pl = dao.findLoved(scrobbleData.artist, scrobbleData.track)
         val allScrobblables = Scrobblables.all
         if (pl != null) {
             if (pl.event == ScrobbleEvent.unlove) {
@@ -369,26 +378,16 @@ object ScrobbleEverywhere {
             }
         } else {
             val loveResults = allScrobblables.mapConcurrently(5) {
-                it to it.loveOrUnlove(track, love)
+                it to it.loveOrUnlove(scrobbleData, love)
             }.toMap()
 
             if (loveResults.values.any { !it.isSuccess }) {
-                val services = loveResults.mapNotNull { (scrobblable, result) ->
+                val services = loveResults.mapNotNull { [scrobblable, result] ->
                     if (!result.isSuccess)
                         scrobblable.userAccount.type
                     else
                         null
                 }
-
-                val scrobbleData = ScrobbleData(
-                    artist = track.artist.name,
-                    track = track.name,
-                    album = track.album?.name,
-                    albumArtist = track.album?.artist?.name,
-                    timestamp = System.currentTimeMillis(),
-                    duration = track.duration,
-                    appId = null
-                )
 
                 val exceptions = loveResults.values.mapNotNull { it.exceptionOrNull() }
 
@@ -406,7 +405,7 @@ object ScrobbleEverywhere {
 
     suspend fun guessAlbumFromCacheLastfm(
         scrobbleData: ScrobbleData,
-        canRequest: suspend () -> Boolean = ::throttledRequest,
+        canRequest: () -> Boolean = RateLimiter.altMetadata::tryAcquire,
     ): AdditionalMetadataResult {
         if (!scrobbleData.album.isNullOrEmpty())
             return AdditionalMetadataResult.Empty
@@ -489,50 +488,77 @@ object ScrobbleEverywhere {
         )
     }
 
-    suspend fun fetchNowPlayingAlbumArt(
+    // from bl4zee1g's fork
+    // Deezer titles carry suffixes like "(feat. X)" that scrobblers often omit
+    private fun String.comparableTitle(): String =
+        replace(Regex("""\s*[(\[][^)\]]*[)\]]"""), "").trim().ifEmpty { trim() }.lowercase()
+
+    suspend fun fetchAlbumArtForDiscordRpc(
+        localAlbumArtHash: Long,
         scrobbleData: ScrobbleData,
-        canRequest: suspend () -> Boolean = ::throttledRequest,
+        canRequest: () -> Boolean = RateLimiter.altMetadata::tryAcquire,
     ): AdditionalMetadataResult {
+        // db cache
+        if (!scrobbleData.album.isNullOrEmpty()) {
+            val cacheKeyAlbum = createCacheKey(
+                scrobbleData.artist,
+                scrobbleData.album
+            )
+
+            val album =
+                lastfmAlbumsCache[cacheKeyAlbum] ?: scrobbleData.albumArtist?.let { albumArtist ->
+                    lastfmAlbumsCache[createCacheKey(albumArtist, scrobbleData.album)]
+                }
+
+            if (album != null) {
+                return AdditionalMetadataResult(
+                    scrobbleData = null,
+                    artUrl = album.image?.medium?.let {
+                        it.takeIf { StarMapper.STAR_PATTERN !in it }
+                    },
+                )
+            }
+
+            val dao = PanoDb.db.getSeenEntitiesDao()
+
+            val bestAlbum = dao.getBestAlbumsForTrack(
+                scrobbleData.albumArtist ?: scrobbleData.artist,
+                scrobbleData.track
+            ).firstOrNull { it.artUpdatedAt != null }
+
+            if (bestAlbum?.artUrl != null) {
+                return AdditionalMetadataResult(
+                    scrobbleData = null,
+                    artUrl = bestAlbum.artUrl,
+                )
+            }
+        }
+
+        val prefs = PlatformStuff.mainPrefs.data.first()
+
+        val artSources = prefs.discordRpc.albumArtSourcesP
+
+        // upload
+        if (MainPrefs.DiscordRpcPrefs.AlbumArtSources.Upload in artSources) {
+            val uploadedUrl =
+                CoverUploader.cachedOrUploadedUrl(localAlbumArtHash, prefs.discordRpc)
+
+            if (uploadedUrl != null) {
+                return AdditionalMetadataResult(
+                    scrobbleData = null,
+                    artUrl = uploadedUrl,
+                )
+            }
+        }
+
         if (scrobbleData.album.isNullOrEmpty())
             return AdditionalMetadataResult.Empty
 
-        val cacheKeyAlbum = createCacheKey(
-            scrobbleData.artist,
-            scrobbleData.album
-        )
-
-        val album =
-            lastfmAlbumsCache[cacheKeyAlbum] ?: scrobbleData.albumArtist?.let { albumArtist ->
-                lastfmAlbumsCache[createCacheKey(scrobbleData.album, albumArtist)]
-            }
-
-        if (album != null) {
-            return AdditionalMetadataResult(
-                scrobbleData = null,
-                artUrl = album.image?.medium?.let {
-                    it.takeIf { StarMapper.STAR_PATTERN !in it }
-                },
-            )
-        }
-
-        // check db cache
-        val dao = PanoDb.db.getSeenEntitiesDao()
-
-        val bestAlbum = dao.getBestAlbumsForTrack(
-            scrobbleData.albumArtist ?: scrobbleData.artist,
-            scrobbleData.track
-        ).firstOrNull { it.artUpdatedAt != null }
-
-        if (bestAlbum?.artUrl != null) {
-            return AdditionalMetadataResult(
-                scrobbleData = null,
-                artUrl = bestAlbum.artUrl,
-            )
-        }
-
-        // look up online
-        if (PlatformStuff.mainPrefs.data.map { it.submitNowPlaying }.first()) {
-            Scrobblables.all.firstOrNull { it.userAccount.type == AccountType.LASTFM }
+        // lastfm now playing
+        if (prefs.submitNowPlaying &&
+            MainPrefs.DiscordRpcPrefs.AlbumArtSources.LastfmNowPlaying in artSources
+        ) {
+            Scrobblables.all.firstOrNull { it.userAccount.type == AccountType.LASTFM && it.userAccount.canScrobble }
                 ?.also {
                     if (!canRequest())
                         return AdditionalMetadataResult.FetchAgain
@@ -554,43 +580,77 @@ object ScrobbleEverywhere {
                 }
         }
 
+        // alt metadata
+        if (MainPrefs.DiscordRpcPrefs.AlbumArtSources.AltMetadataSource in artSources &&
+            prefs.altMetadataSourceP != null &&
+            canRequest()
+        ) {
+            return fetchAlbumFromAltSource(
+                requester = Requesters.getAltMetadataRequester(prefs.altMetadataSourceP!!),
+                scrobbleData = scrobbleData
+            ).copy(scrobbleData = null)
+        }
+
         return AdditionalMetadataResult.Empty
     }
 
-    private suspend fun fetchFromDeezer(
+    private suspend fun fetchAlbumFromAltSource(
+        requester: MetadataLookupSource,
         scrobbleData: ScrobbleData,
     ): AdditionalMetadataResult {
-        val cacheKey = createCacheKey(scrobbleData.artist, scrobbleData.track)
-        var track = deezerTracksCache[cacheKey]
+        val artistName = scrobbleData.albumArtist ?: scrobbleData.artist
+        val trackCacheKey = createCacheKey(artistName, "tr:" + scrobbleData.track)
+        val albumCacheKey = if (scrobbleData.album != null)
+            createCacheKey(artistName, "al:" + scrobbleData.album)
+        else
+            null
+        var cachedAlbum =
+            albumCacheKey?.let { altSourceAlbumsCache[it] } ?: altSourceAlbumsCache[trackCacheKey]
 
-        if (track == null) {
-            Requesters.deezerRequester.searchTrack(
-                scrobbleData.artist,
-                scrobbleData.track,
-                limit = 5
-            ).onFailure {
-                Logger.w(it) { "Failed to search Deezer for track" }
-            }.onSuccess {
-                track = it.data.firstOrNull {
-                    it.title.equals(scrobbleData.track, ignoreCase = true)
-                    // the album may be absent in scrobbleData, and the artist may contain multiple artists,
-                    // so we don't check them here
+        if (cachedAlbum == null) {
+            if (scrobbleData.album != null) {
+                requester.searchAlbums(
+                    "\"$artistName\" \"${scrobbleData.album}\"",
+                    limit = 5
+                ).onFailure {
+                    Logger.w(it) { "Failed to search Deezer for album" }
+                }.onSuccess {
+                    Logger.d { "deezer albums: ${it.joinToString("\n")}" }
+                    cachedAlbum = it.firstOrNull {
+                        it.name.comparableTitle() == scrobbleData.album.comparableTitle()
+                    }
+                }
+            } else {
+                requester.searchTracks(
+                    "\"${scrobbleData.artist}\" \"${scrobbleData.track}\"",
+                    limit = 5
+                ).onFailure {
+                    Logger.w(it) { "Failed to search Deezer for track" }
+                }.onSuccess {
+                    Logger.d { "deezer tracks: ${it.joinToString("\n")}" }
+                    cachedAlbum = it.firstOrNull {
+                        it.name.comparableTitle() == scrobbleData.track.comparableTitle()
+                        // the album may be absent in scrobbleData, and the artist may contain multiple artists,
+                        // so we don't check them here
+                    }?.album
                 }
             }
         }
 
-        if (track != null) {
-            deezerTracksCache.put(cacheKey, track)
-
+        if (cachedAlbum != null) {
             val sd = scrobbleData.copy(
-                artist = track.artist.name,
-                albumArtist = null,
-                album = scrobbleData.album ?: track.album.title
+                album = scrobbleData.album ?: cachedAlbum.name
+            )
+
+            altSourceAlbumsCache.put(trackCacheKey, cachedAlbum)
+            altSourceAlbumsCache.put(
+                albumCacheKey ?: createCacheKey(artistName, "al:" + sd.album),
+                cachedAlbum
             )
 
             return AdditionalMetadataResult(
                 scrobbleData = sd,
-                artUrl = track.album.cover_medium,
+                artUrl = cachedAlbum.image?.medium,
             )
         }
 

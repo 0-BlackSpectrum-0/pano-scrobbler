@@ -78,7 +78,7 @@ class ScrobbleQueueTest {
                 trackNumber = 1,
                 durationMillis = 180_000L,
                 normalizedUrlHost = null,
-                artUrl = null
+                extraTags = emptyMap(),
             )
         }
 
@@ -120,7 +120,7 @@ class ScrobbleQueueTest {
                 trackNumber = 1,
                 durationMillis = 180_000L,
                 normalizedUrlHost = null,
-                artUrl = null
+                extraTags = emptyMap(),
             )
         }
 

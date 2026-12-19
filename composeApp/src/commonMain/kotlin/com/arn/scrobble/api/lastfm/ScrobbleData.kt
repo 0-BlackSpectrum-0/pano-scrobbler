@@ -1,7 +1,13 @@
 package com.arn.scrobble.api.lastfm
 
 import androidx.annotation.Keep
+import androidx.room3.ColumnInfo
+import androidx.room3.ColumnTypeConverters
+import com.arn.scrobble.api.listenbrainz.ListenBrainzMbidResolver
+import com.arn.scrobble.db.StringMapTypeConverter
 import kotlinx.serialization.Serializable
+
+internal const val FULL_ARTIST_CREDIT_TAG = "com.arn.scrobble.full_artist_credit"
 
 @Keep
 @Serializable
@@ -14,6 +20,10 @@ data class ScrobbleData(
     val albumArtist: String?,
     val duration: Long?,
     val appId: String?,
+
+    @ColumnInfo(defaultValue = "")
+    @field:ColumnTypeConverters(StringMapTypeConverter::class)
+    val extraTags: Map<String, String> = emptyMap(),
 ) {
     @androidx.room3.Ignore
     @kotlinx.serialization.Transient
@@ -28,7 +38,8 @@ data class ScrobbleData(
         albumArtist: String?,
         duration: Long?,
         appId: String?,
-        artUrl: String? = null,
+        extraTags: Map<String, String> = emptyMap(),
+        artUrl: String?,
     ) : this(
         artist = artist,
         track = track,
@@ -38,6 +49,7 @@ data class ScrobbleData(
         albumArtist = albumArtist,
         duration = duration,
         appId = appId,
+        extraTags = extraTags,
     ) {
         this.artUrl = artUrl
     }
@@ -60,4 +72,20 @@ data class ScrobbleData(
         album = album?.trim()?.ifEmpty { null },
         albumArtist = albumArtist?.trim()?.ifEmpty { null },
     )
+
+    companion object {
+        fun fromTrack(track: Track) = ScrobbleData(
+            artist = track.artist.name,
+            track = track.name,
+            album = track.album?.name,
+            timestamp = track.date ?: (System.currentTimeMillis() / 1000),
+            albumArtist = track.album?.artist?.name,
+            duration = track.duration,
+            appId = null,
+            extraTags = buildMap {
+                track.mbid?.let { put(ListenBrainzMbidResolver.MUSICBRAINZ_TRACKID, it) }
+                track.msid?.let { put(ListenBrainzMbidResolver.RECORDING_MSID, it) }
+            }
+        )
+    }
 }

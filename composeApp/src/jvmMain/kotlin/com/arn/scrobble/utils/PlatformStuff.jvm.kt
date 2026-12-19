@@ -16,6 +16,7 @@ import com.arn.scrobble.db.PanoDb
 import com.arn.scrobble.main.ScrobblerState
 import com.arn.scrobble.pref.MainPrefs
 import com.arn.scrobble.ui.PanoSnackbarVisuals
+import com.arn.scrobble.ui.TouchDragHook
 import com.arn.scrobble.utils.Stuff.stateInWithCache
 import io.ktor.http.encodeURLPath
 import kotlinx.coroutines.Dispatchers
@@ -51,14 +52,20 @@ actual object PlatformStuff {
 
     actual const val hasSystemLocaleStore = false
 
+    actual val touchMode get() = TouchDragHook.touchMode
+
     actual val supportsSpotifyRemote = DesktopStuff.IS_WINDOWS
+
+    actual val supportsMediaUserRating = DesktopStuff.IS_LINUX
+
+    actual val noUpdateCheck = DesktopStuff.IS_LINUX && System.getenv("APPDIR").isNullOrEmpty()
 
     actual val appIdPlaceholder
         get() =
             if (DesktopStuff.IS_LINUX)
-                "<MPRIS_ID>"
+                "<app_name> or <MPRIS_ID>"
             else
-                "<AUMID>"
+                "<app_name> or <AUMID>"
 
 
     actual val filesDir by lazy {

@@ -22,10 +22,10 @@ abstract class BaseBillingRepository {
     protected val _licenseError = MutableSharedFlow<LicenseError>()
     val licenseError = _licenseError.asSharedFlow()
     abstract val purchaseMethods: List<PurchaseMethod>
-    abstract val needsActivationCode: Boolean
+    abstract val isNonPlay: Boolean
     val bypassProLock = MutableStateFlow(false)
     val licenseState by lazy {
-        receipt.map { (receipt, signature) ->
+        receipt.map { [receipt, signature] ->
             withContext(Dispatchers.IO) {
                 if (receipt == null) {
                     LicenseState.NO_LICENSE
@@ -50,4 +50,5 @@ abstract class BaseBillingRepository {
     abstract suspend fun checkAndStoreLicense(receipt: String)
     protected abstract fun verifyPurchase(data: String, signature: String?): Boolean
     abstract fun launchBillingFlow(purchaseMethod: PurchaseMethod, activity: Any?)
+    abstract suspend fun githubOauthFlow()
 }

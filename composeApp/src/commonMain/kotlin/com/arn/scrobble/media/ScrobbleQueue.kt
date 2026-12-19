@@ -30,6 +30,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.compose.resources.getString
 import pano_scrobbler.composeapp.generated.resources.Res
 import pano_scrobbler.composeapp.generated.resources.parse_error
+import pano_scrobbler.composeapp.generated.resources.parse_error_desc
 import pano_scrobbler.composeapp.generated.resources.scrobble_ignored
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
@@ -100,7 +101,7 @@ class ScrobbleQueue(
     // required because uptimeMillis pauses / slows down in deep sleep
 
     private fun prune() {
-        scrobbleTasks.entries.removeAll { (hash, job) ->
+        scrobbleTasks.entries.removeAll { [hash, job] ->
             val done = job.isCancelled || job.isCompleted
             if (done) {
                 temporaryApprovals.remove(hash)?.cancel()
@@ -111,7 +112,7 @@ class ScrobbleQueue(
     }
 
     fun shutdown() {
-        scrobbleTasks.forEach { (_, job) ->
+        scrobbleTasks.forEach { [_, job] ->
             job.cancel()
         }
 
@@ -176,7 +177,7 @@ class ScrobbleQueue(
                     }
 
                 // listenbrainz msid for now playing
-                val msid = npResults?.firstNotNullOfOrNull { (k, v) ->
+                val msid = npResults?.firstNotNullOfOrNull { [k, v] ->
                     if (k.userAccount.type == AccountType.LISTENBRAINZ && v.isSuccess)
                         v.getOrThrow().msid
                     else
@@ -184,14 +185,6 @@ class ScrobbleQueue(
                 }
 
                 trackInfo.nowPlayingSubmitted(msid)
-
-                val lastfmNpSucc = npResults?.any { (k, v) ->
-                    k.userAccount.type == AccountType.LASTFM && v.isSuccess
-                } == true
-
-                if (lastfmNpSucc && trackInfo.artUrlState == PlayingTrackInfo.ArtUrlState.None) {
-                    trackInfo.setArtUrlState(PlayingTrackInfo.ArtUrlState.CanFetch)
-                }
 
                 if (msid != null || PlatformStuff.isDesktop) {
                     notifyPlayingTrackEvent(trackInfo.toTrackPlayingEvent())
@@ -223,7 +216,7 @@ class ScrobbleQueue(
                     val scrobbleSd = if (fetchAdditionalMetadata) {
                         val additionalMetadata = ScrobbleEverywhere.fetchMissingMetadata(
                             scrobbleData
-                        ) { true }
+                        )
 
                         ScrobbleEverywhere.preprocessMetadata(
                             additionalMetadata.scrobbleData ?: scrobbleData,
@@ -352,13 +345,12 @@ class ScrobbleQueue(
                             notiKey = trackInfo.notiKey,
                             hash = hash,
                             scrobbleError = ScrobbleError(
-                                getString(Res.string.parse_error),
+                                getString(Res.string.parse_error) + " • " + getString(Res.string.parse_error_desc),
                                 null,
                                 trackInfo.appId,
                                 canFixMetadata = true
                             ),
                             scrobbleData = scrobbleData.copy(albumArtist = ""),
-                            msid = null,
                         )
                     )
                 }
@@ -386,7 +378,7 @@ class ScrobbleQueue(
                     )
 
                     if (artUrl != null) {
-                        trackInfo.setArtUrlState(PlayingTrackInfo.ArtUrlState(artUrl))
+                        trackInfo.setArtUrl(artUrl)
                     }
 
                     notifyPlayingTrackEvent(
@@ -419,7 +411,7 @@ class ScrobbleQueue(
     ) {
         val failedTextLines = mutableListOf<String>()
         var ignored = false
-        scrobbleResults.forEach { (scrobblable, result) ->
+        scrobbleResults.forEach { [scrobblable, result] ->
             if (result.isFailure) {
                 val exception = scrobbleResults[scrobblable]?.exceptionOrNull()
 
@@ -447,7 +439,6 @@ class ScrobbleQueue(
                             scrobbleData.appId,
                             canFixMetadata = true,
                         ),
-                        msid = null,
                     )
                 )
             }

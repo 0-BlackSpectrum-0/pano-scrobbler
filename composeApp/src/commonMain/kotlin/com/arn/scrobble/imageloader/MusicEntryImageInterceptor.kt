@@ -9,7 +9,7 @@ import com.arn.scrobble.api.Requesters
 import com.arn.scrobble.api.lastfm.Album
 import com.arn.scrobble.api.lastfm.Artist
 import com.arn.scrobble.api.lastfm.Track
-import com.arn.scrobble.api.spotify.SpotifySearchType
+import com.arn.scrobble.db.CustomMetadataMapping
 import com.arn.scrobble.db.PanoDb
 import com.arn.scrobble.utils.PlatformStuff
 import kotlinx.coroutines.Dispatchers
@@ -26,10 +26,9 @@ class MusicEntryImageInterceptor : Interceptor {
     private val delayMs = 400L
     private val musicEntryCache by lazy { LruCache<String, FetchedImageUrls>(500) }
     private val semaphore = Semaphore(1)
-    private val customSpotifyMappingsDao by lazy { PanoDb.db.getCustomSpotifyMappingsDao() }
-    private val spotifyArtistSearchApproximate by lazy { PlatformStuff.mainPrefs.data.map { it.spotifyArtistSearchApproximate } }
-    private val useSpotify by lazy { PlatformStuff.mainPrefs.data.map { it.spotifyApi } }
-    private val useDeezer by lazy { PlatformStuff.mainPrefs.data.map { it.deezerApi } }
+    private val customMappingsDao by lazy { PanoDb.db.getCustomMetadataMappingsDao() }
+    private val artistSearchApproximate by lazy { PlatformStuff.mainPrefs.data.map { it.artistSearchApproximate } }
+    private val altMetadataSource by lazy { PlatformStuff.mainPrefs.data.map { it.altMetadataSourceP } }
     private val useItunes by lazy { PlatformStuff.mainPrefs.data.map { it.itunesApi } }
     private val useMediaSessionArt by lazy { PlatformStuff.mainPrefs.data.map { it.useMediaSessionArt } }
 
@@ -63,6 +62,10 @@ class MusicEntryImageInterceptor : Interceptor {
         return chain.withRequest(request).proceed()
     }
 
+    private suspend fun requester() =
+        altMetadataSource.first()
+            ?.let { Requesters.getAltMetadataRequester(it) }
+
     suspend fun resolveUrls(musicEntryImageReq: MusicEntryImageReq): FetchedImageUrls? {
         suspend fun <T> networkCallWithSemaphore(block: suspend () -> Result<T>): Result<T>? {
             return if (!musicEntryImageReq.allowNetwork) null
@@ -73,27 +76,31 @@ class MusicEntryImageInterceptor : Interceptor {
                 }
         }
 
+        suspend fun CustomMetadataMapping.lookupById(): FetchedImageUrls? {
+            if (source == CustomMetadataMapping.FILE_SOURCE)
+                return FetchedImageUrls(path)
+
+            val requester = requester() ?: return null
+
+            if (source != requester.source.name)
+                return null
+
+            return networkCallWithSemaphore {
+                if (album.isNotEmpty())
+                    requester.albumById(path)
+                else
+                    requester.artistById(path)
+            }
+                ?.map { FetchedImageUrls(it?.image?.medium, it?.image?.large) }
+                ?.recover { FetchedImageUrls(null) }
+                ?.getOrNull()
+        }
+
         suspend fun customAlbumArtMapping(
             artistName: String,
             albumName: String
-        ): FetchedImageUrls? {
-            val customMapping = customSpotifyMappingsDao.searchAlbum(artistName, albumName)
-
-            return if (customMapping != null && customMapping.fileUri != null)
-                FetchedImageUrls(customMapping.fileUri)
-            else if (customMapping != null && useSpotify.first() && customMapping.spotifyId != null) {
-                networkCallWithSemaphore {
-                    Requesters.spotifyRequester.album(
-                        customMapping.spotifyId
-                    )
-                }?.map {
-                    FetchedImageUrls(it.mediumImageUrl, it.largeImageUrl)
-                }?.recover { FetchedImageUrls(null) }
-                    ?.getOrNull()
-            } else {
-                null
-            }
-        }
+        ): FetchedImageUrls? =
+            customMappingsDao.searchAlbum(artistName, albumName)?.lookupById()
 
         val entry = musicEntryImageReq.musicEntry
         val key = MusicEntryReqKeyer.genKey(musicEntryImageReq)
@@ -106,74 +113,47 @@ class MusicEntryImageInterceptor : Interceptor {
         val fetchedImageUrls = withContext(Dispatchers.IO) {
             when (entry) {
                 is Artist -> {
-                    val customMapping = customSpotifyMappingsDao.searchArtist(entry.name)
-                    val imageUrls = if (customMapping != null) {
-                        if (customMapping.spotifyId == null) {
-                            FetchedImageUrls(customMapping.fileUri)
-                        } else if (useSpotify.first()) {
+                    val customMapping = customMappingsDao.searchArtist(entry.name)
+                    if (customMapping != null) {
+                        customMapping.lookupById()
+                    } else {
+                        val requester = requester()
+                        if (requester != null) {
                             networkCallWithSemaphore {
-                                Requesters.spotifyRequester.artist(customMapping.spotifyId)
-                            }?.map {
-                                FetchedImageUrls(it.mediumImageUrl, it.largeImageUrl)
-                            }?.recover {
-                                FetchedImageUrls(null)
-                            }?.getOrNull()
-                        } else {
-                            FetchedImageUrls(null)
-                        }
-                    } else if (useSpotify.first()) {
-                        val spotifyArtists = networkCallWithSemaphore {
-                            Requesters.spotifyRequester.search(
-                                entry.name,
-                                SpotifySearchType.artist,
-                                market = PlatformStuff.mainPrefs.data.map { it.spotifyCountryP }
-                                    .first(),
-                                limit = 3
-                            )
-                        }
-                            ?.map { it.artists?.items.orEmpty() }
-                            ?.recover { emptyList() }
-                            ?.getOrNull()
+                                requester.searchArtists(
+                                    entry.name,
+                                    region = PlatformStuff.mainPrefs.data.map { it.spotifyCountryP }
+                                        .first(),
+                                    limit = 3
+                                )
+                            }
+                                ?.recover { emptyList() }
+                                ?.getOrNull()
+                                .let { artists ->
+                                    val caseInsensitiveMatch = artists?.find {
+                                        it.name.equals(entry.name, ignoreCase = true) &&
+                                                it.image != null
+                                    }
 
-                        val caseInsensitiveMatch = spotifyArtists?.find {
-                            it.name.equals(entry.name, ignoreCase = true) &&
-                                    !it.images.isNullOrEmpty()
-                        }
+                                    val approximateMatch = artists?.firstOrNull()
 
-                        val approximateMatch = spotifyArtists?.firstOrNull()
+                                    val artistItem = if (artistSearchApproximate.first())
+                                        caseInsensitiveMatch ?: approximateMatch
+                                    else
+                                        caseInsensitiveMatch
 
-                        val artistItem = if (spotifyArtistSearchApproximate.first())
-                            caseInsensitiveMatch ?: approximateMatch
-                        else
-                            caseInsensitiveMatch
-
-                        if (artistItem != null)
-                            FetchedImageUrls(artistItem.mediumImageUrl, artistItem.largeImageUrl)
-                        else if (spotifyArtists != null)
-                            FetchedImageUrls(null)
-                        else
+                                    if (artistItem != null)
+                                        FetchedImageUrls(
+                                            artistItem.image?.medium,
+                                            artistItem.image?.large
+                                        )
+                                    else if (artists != null)
+                                        FetchedImageUrls(null)
+                                    else
+                                        null
+                                }
+                        } else
                             null
-                    } else {
-                        null
-                    }
-
-                    if ((imageUrls == null || imageUrls.mediumImage == null) && useDeezer.first()) {
-                        val deezerArtists = networkCallWithSemaphore {
-                            Requesters.deezerRequester.searchArtist(entry.name, limit = 3)
-                        }?.map { it.data }?.recover { emptyList() }?.getOrNull()
-
-                        val deezerMatch = deezerArtists?.find {
-                            it.name.equals(entry.name, ignoreCase = true) &&
-                                    (it.picture_medium != null || it.picture_big != null)
-                        } ?: deezerArtists?.firstOrNull { it.picture_medium != null || it.picture_big != null }
-
-                        if (deezerMatch != null) {
-                            FetchedImageUrls(deezerMatch.mediumImageUrl, deezerMatch.largeImageUrl)
-                        } else {
-                            imageUrls
-                        }
-                    } else {
-                        imageUrls
                     }
                 }
 
@@ -224,7 +204,10 @@ class MusicEntryImageInterceptor : Interceptor {
                                     )
 
                                     val bestAlbumWithArt =
-                                        bestAlbums.firstOrNull { it.artUpdatedAt != null }
+                                        bestAlbums.firstOrNull {
+                                            it.artUpdatedAt != null &&
+                                                    it.artUrl?.contains(StarMapper.STAR_PATTERN) == false
+                                        }
 
                                     bestAlbumWithArt ?: bestAlbums.firstOrNull()
                                 }
@@ -303,61 +286,33 @@ class MusicEntryImageInterceptor : Interceptor {
                             }
                         }
                     }
-                    if ((fetchedAlbumImageUrls == null || fetchedAlbumImageUrls.mediumImage == null) && album != null && artist != null) {
-                        if (useSpotify.first()) {
-                            val spotifyAlbums = networkCallWithSemaphore {
-                                Requesters.spotifyRequester.search(
-                                    "album:\"${album.name}\" artist:\"${artist.name}\"",
-                                    SpotifySearchType.album,
-                                    market = PlatformStuff.mainPrefs.data.map { it.spotifyCountryP }.first(),
-                                    limit = 3
-                                )
-                            }?.map { it.albums?.items.orEmpty() }?.recover { emptyList() }?.getOrNull()
+                    if ((fetchedAlbumImageUrls == null || fetchedAlbumImageUrls.mediumImage == null) && album != null && artist != null && useItunes.first()) {
+                        val itunesAlbums = networkCallWithSemaphore {
+                            Requesters.itunesRequester.searchAlbums(
+                                q = "${artist.name} ${album.name}",
+                                region = PlatformStuff.mainPrefs.data.map { it.spotifyCountryP }.first(),
+                                limit = 3
+                            )
+                        }?.map { it.results }?.recover { emptyList() }?.getOrNull()
 
-                            val spotifyMatch = spotifyAlbums?.find {
-                                it.name.equals(album.name, ignoreCase = true) && !it.images.isNullOrEmpty()
-                            } ?: spotifyAlbums?.firstOrNull { !it.images.isNullOrEmpty() }
+                        val itunesMatch = itunesAlbums?.find {
+                            it.collectionName.equals(album.name, ignoreCase = true) &&
+                                    it.artworkUrl100 != null
+                        } ?: itunesAlbums?.firstOrNull { it.artworkUrl100 != null }
 
-                            if (spotifyMatch != null) {
-                                fetchedAlbumImageUrls = FetchedImageUrls(spotifyMatch.mediumImageUrl, spotifyMatch.largeImageUrl)
-                            }
+                        val artUrl100 = itunesMatch?.artworkUrl100
+                        if (artUrl100 != null) {
+                            fetchedAlbumImageUrls = FetchedImageUrls(
+                                artUrl100.replace("100x100bb", "600x600bb"),
+                                artUrl100.replace("100x100bb", "1200x1200bb")
+                            )
                         }
+                    }
 
-                        if ((fetchedAlbumImageUrls == null || fetchedAlbumImageUrls.mediumImage == null) && useDeezer.first()) {
-                            val deezerAlbums = networkCallWithSemaphore {
-                                Requesters.deezerRequester.searchAlbum(artist.name, album.name, limit = 3)
-                            }?.map { it.data }?.recover { emptyList() }?.getOrNull()
-
-                            val deezerMatch = deezerAlbums?.find {
-                                it.title.equals(album.name, ignoreCase = true) &&
-                                        (it.cover_medium != null || it.cover_big != null)
-                            } ?: deezerAlbums?.firstOrNull { it.cover_medium != null || it.cover_big != null }
-
-                            if (deezerMatch != null) {
-                                fetchedAlbumImageUrls = FetchedImageUrls(deezerMatch.mediumImageUrl, deezerMatch.largeImageUrl)
-                            }
-                        }
-
-                        if ((fetchedAlbumImageUrls == null || fetchedAlbumImageUrls.mediumImage == null) && useItunes.first()) {
-                            val itunesAlbums = networkCallWithSemaphore {
-                                Requesters.itunesRequester.searchAlbum(artist.name, album.name, limit = 3)
-                            }?.map { it.results }?.recover { emptyList() }?.getOrNull()
-
-                            val itunesMatch = itunesAlbums?.find {
-                                it.collectionName.equals(album.name, ignoreCase = true) &&
-                                        it.artworkUrl100 != null
-                            } ?: itunesAlbums?.firstOrNull { it.artworkUrl100 != null }
-
-                            if (itunesMatch != null) {
-                                fetchedAlbumImageUrls = FetchedImageUrls(itunesMatch.mediumImageUrl, itunesMatch.largeImageUrl)
-                            }
-                        }
-
-                        if ((fetchedAlbumImageUrls == null || fetchedAlbumImageUrls.mediumImage == null) && useMediaSessionArt.first()) {
-                            val trackArtUrl = (entry as? Track)?.artUrl
-                            if (trackArtUrl != null) {
-                                fetchedAlbumImageUrls = FetchedImageUrls(trackArtUrl)
-                            }
+                    if ((fetchedAlbumImageUrls == null || fetchedAlbumImageUrls.mediumImage == null) && useMediaSessionArt.first()) {
+                        val trackArtUrl = (entry as? Track)?.artUrl
+                        if (trackArtUrl != null) {
+                            fetchedAlbumImageUrls = FetchedImageUrls(trackArtUrl)
                         }
                     }
                     fetchedAlbumImageUrls
@@ -377,9 +332,10 @@ class MusicEntryImageInterceptor : Interceptor {
 
         if (req.musicEntry is Album) {
             // remove all tracks of the album
+            val nullAlbumKey = key.replaceFirst("|album=${req.musicEntry.name}", "|album=null")
 
             musicEntryCache.snapshot().keys
-                .filter { it.startsWith(key) }
+                .filter { it.startsWith("$key|") || it.startsWith("$nullAlbumKey|") }
                 .forEach { musicEntryCache.remove(it) }
         }
     }

@@ -20,7 +20,6 @@ import com.arn.scrobble.icons.Check
 import com.arn.scrobble.icons.Icons
 import com.arn.scrobble.main.ScrobblerState
 import com.arn.scrobble.pref.AppListSaveType
-import com.arn.scrobble.updates.UpdateAction
 import kotlinx.serialization.Serializable
 import pano_scrobbler.composeapp.generated.resources.Res
 import pano_scrobbler.composeapp.generated.resources.add
@@ -105,6 +104,9 @@ sealed interface PanoRoute : NavKey {
 
     @Serializable
     data object LoginPleroma : PanoRoute
+
+    @Serializable
+    data object LoginTeal : PanoRoute
 
     @Serializable
     data object LoginGnufm : PanoRoute
@@ -294,12 +296,6 @@ sealed interface PanoRoute : NavKey {
         data object ChartsLegend : Modal
 
         @Serializable
-        data class UpdateAvailable(
-            val updateAction: UpdateAction,
-        ) : Modal
-
-
-        @Serializable
         data object HiddenTags : Modal
 
         @Serializable
@@ -348,7 +344,6 @@ sealed interface PanoRoute : NavKey {
         data class EditScrobble(
             val origScrobbleData: ScrobbleData,
             val scrobbleData: ScrobbleData = origScrobbleData,
-            val msid: String? = null,
             val hash: Int? = null, // from notification
             val key: String? = null, // from main ui
             override val isExpanded: Boolean = false,
@@ -411,6 +406,7 @@ sealed interface PanoRoute : NavKey {
 
             AccountType.PLEROMA,
             AccountType.FILE,
+            AccountType.TEALFM,
                 -> listOf(
                 PanoTab.ScrobblesNoSubtabs,
             )

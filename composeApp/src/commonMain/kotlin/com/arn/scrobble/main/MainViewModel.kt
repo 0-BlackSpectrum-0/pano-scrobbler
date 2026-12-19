@@ -22,18 +22,24 @@ import com.arn.scrobble.work.CommonWorkState
 import com.arn.scrobble.work.DigestWork
 import com.arn.scrobble.work.DigestWorker
 import com.arn.scrobble.work.PendingScrobblesWork
+import com.arn.scrobble.work.UpdaterWork
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.SerializationException
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
 
-class MainViewModel : ViewModel() {
+class MainViewModel(val isMainUi: Boolean) : ViewModel() {
 
     val drawerDataMap = mutableStateMapOf<UserCached, DrawerData>()
 
@@ -45,6 +51,8 @@ class MainViewModel : ViewModel() {
 
     private val _scrobblerStateFlow = MutableStateFlow<ScrobblerState>(ScrobblerState.Unknown)
     val scrobblerStateFlow = _scrobblerStateFlow.asStateFlow()
+    private var loadDrawerDataJob: Job? = null
+    private var oauthJob: Job? = null
 
     init {
         Stuff.globalExceptionFlow.map { e ->
@@ -65,15 +73,10 @@ class MainViewModel : ViewModel() {
             }
         }.launchIn(viewModelScope)
 
-        repository.initBillingClient()
-        repository.startDataSourceConnections()
-
-        queryPurchasesAsync()
-
         if (!PlatformStuff.isDesktop && !PlatformStuff.isTv)
             viewModelScope.launch {
                 if (DigestWork.state().first() == null) {
-                    val (nextWeek, nextMonth) = DigestWorker.nextWeekAndMonth()
+                    val [nextWeek, nextMonth] = DigestWorker.nextWeekAndMonth()
 
                     DigestWork.schedule(
                         nextWeek,
@@ -82,22 +85,46 @@ class MainViewModel : ViewModel() {
                 }
             }
 
-        // schedule pending scrobbles work on UI start
-        viewModelScope.launch {
-            val force = PanoDb.db.getPendingScrobblesDao().canForceRetry()
-            val hasPending = if (!force)
-                PanoDb.db.getPendingScrobblesDao().count() > 0
-            else
-                true
+        if (isMainUi) {
+            repository.initBillingClient()
+            repository.startDataSourceConnections()
 
-            val isRunning = PendingScrobblesWork.state().first() == CommonWorkState.RUNNING
+            queryPurchasesAsync()
 
-            if (hasPending && !isRunning) {
-                PendingScrobblesWork.schedule(force)
+            // schedule pending scrobbles work on UI start
+            viewModelScope.launch {
+                val force = PanoDb.db.getPendingScrobblesDao().canForceRetry()
+                val hasPending = if (!force)
+                    PanoDb.db.getPendingScrobblesDao().count() > 0
+                else
+                    true
+
+                val isRunning = PendingScrobblesWork.state().first() == CommonWorkState.RUNNING
+
+                if (hasPending && !isRunning) {
+                    PendingScrobblesWork.schedule(force)
+                }
+            }
+
+            updateScrobblerServiceState(true)
+
+            if (!PlatformStuff.noUpdateCheck) {
+                viewModelScope.launch {
+                    delay(2.seconds)
+
+                    if (PlatformStuff.mainPrefs.data.map {
+                            it.autoUpdates
+                                    &&
+                                    (System.currentTimeMillis() -
+                                            (it.lastUpdateCheckTime
+                                                ?: 0)) > 12.hours.inWholeMilliseconds
+                        }.first()
+                    ) {
+                        UpdaterWork.schedule(true)
+                    }
+                }
             }
         }
-
-        updateScrobblerServiceState(true)
     }
 
     fun updateScrobblerServiceState(requestRebind: Boolean) {
@@ -138,47 +165,71 @@ class MainViewModel : ViewModel() {
         repository.launchBillingFlow(purchaseMethod, activity)
     }
 
+    fun githubOauthFlow() {
+        oauthJob?.cancel()
+        oauthJob = viewModelScope.launch {
+            try {
+                withTimeout(60.seconds) {
+                    repository.githubOauthFlow()
+                }
+            } catch (e: IllegalStateException) {
+                if (e is CancellationException) {
+                    ensureActive()
+                }
+                Stuff.globalSnackbarFlow.emit(
+                    PanoSnackbarVisuals(
+                        message = "Failed to open Github OAuth: ${e.redactedMessage}",
+                        isError = true
+                    )
+                )
+            }
+        }
+    }
+
     override fun onCleared() {
         repository.endDataSourceConnections()
     }
 
-    suspend fun loadDrawerData(user: UserCached) {
-        val exists = user in drawerDataMap
+    fun loadDrawerData(user: UserCached) {
+        loadDrawerDataJob?.cancel()
+        loadDrawerDataJob = viewModelScope.launch {
+            val exists = user in drawerDataMap
 
-        if (exists)
-            delay(2.seconds)
+            if (exists)
+                delay(2.seconds)
 
-        if (user.isSelf) {
-            PlatformStuff.mainPrefs.data.map {
-                it.drawerData[it.currentAccountType]
-            }.first()
-                ?.let { drawerDataMap[user] = it }
-        }
-
-        val scrobblable = Scrobblables.current
-        scrobblable
-            ?.loadDrawerData(user.name)
-            ?.onSuccess { dd ->
-                if (user.isSelf) {
-                    PlatformStuff.mainPrefs.updateData { p ->
-                        p.copy(
-                            drawerData = p.drawerData + (p.currentAccountType to dd),
-                            scrobbleAccounts = p.scrobbleAccounts.map {
-                                if (it.type == p.currentAccountType &&
-                                    dd.profilePicUrl != null &&
-                                    dd.profilePicUrl != it.user.largeImage
-                                ) {
-                                    val u = it.user.copy(largeImage = dd.profilePicUrl)
-                                    it.copy(user = u)
-                                } else {
-                                    it
-                                }
-                            }
-                        )
-                    }
-                }
-                drawerDataMap[user] = dd
+            if (user.isSelf) {
+                PlatformStuff.mainPrefs.data.map {
+                    it.drawerData[it.currentAccountType]
+                }.first()
+                    ?.let { drawerDataMap[user] = it }
             }
+
+            val scrobblable = Scrobblables.current
+            scrobblable
+                ?.loadDrawerData(user.name)
+                ?.onSuccess { dd ->
+                    if (user.isSelf) {
+                        PlatformStuff.mainPrefs.updateData { p ->
+                            p.copy(
+                                drawerData = p.drawerData + (p.currentAccountType to dd),
+                                scrobbleAccounts = p.scrobbleAccounts.map {
+                                    if (it.type == p.currentAccountType &&
+                                        dd.profilePicUrl != null &&
+                                        dd.profilePicUrl != it.user.largeImage
+                                    ) {
+                                        val u = it.user.copy(largeImage = dd.profilePicUrl)
+                                        it.copy(user = u)
+                                    } else {
+                                        it
+                                    }
+                                }
+                            )
+                        }
+                    }
+                    drawerDataMap[user] = dd
+                }
+        }
     }
 
     companion object {

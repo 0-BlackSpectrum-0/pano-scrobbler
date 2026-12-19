@@ -39,7 +39,6 @@ class SessListener(
         AndroidStuff.applicationContext.getSystemService(AudioManager::class.java)!!
     }
 
-    override val notifyTimelineUpdates = false
     private val mainPrefs = PlatformStuff.mainPrefs
     private var platformControllers = emptyList<MediaController>()
 
@@ -54,6 +53,9 @@ class SessListener(
         mainPrefs.data.stateInWithCache(scope) { it.blockedPackages }
     private val temporaryScrobblePackages =
         mainPrefs.data.stateInWithCache(scope) { it.temporaryScrobblePackages }
+
+    private val scrobbleSpotifyNonMusic =
+        mainPrefs.data.stateInWithCache(scope) { it.scrobbleSpotifyNonMusic }
 
     init {
         scope.launch {
@@ -70,7 +72,7 @@ class SessListener(
                 .collect {
                     onActiveSessionsChanged(platformControllers)
                     val tokensToKeep = sessionTrackers
-                        .filter { (k, v) ->
+                        .filter { [k, v] ->
                             shouldScrobble(v.trackInfo.appId)
                         }
                         .keys
@@ -87,9 +89,8 @@ class SessListener(
         return should
     }
 
-    fun isAppAllowListed(appId: String): Boolean {
-        return appId in allowedPackages.value
-    }
+    fun isAppAllowListed(appId: String): Boolean =
+        appId in allowedPackages.value
 
     @Synchronized
     override fun onActiveSessionsChanged(controllers: List<MediaController>?) {
@@ -252,20 +253,35 @@ class SessListener(
             override fun onMetadataChanged(metadata: MediaMetadata?) {
                 metadata ?: return
 
-
 //            if (BuildKonfig.DEBUG)
 //                metadata.dump()
 
-                val (metadataInfo, ignoreScrobble) = transformMediaMetadata(trackInfo, metadata)
+                val mediaId = metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
+                val ignoreSpotifyNonMusic = !scrobbleSpotifyNonMusic.value && mediaId != null && (
+                        mediaId.startsWith("spotify:episode:") ||
+                                mediaId.startsWith("spotify:chapter:")
+                        )
 
-                metadataChanged(metadataInfo, ignoreScrobble)
+                val [metadataInfo, ignoreScrobble] = transformMediaMetadata(trackInfo, metadata)
+
+                metadataChanged(metadataInfo, ignoreScrobble || ignoreSpotifyNonMusic)
+
+                // media players like Navic publish no art url, so keep the cover bitmap for the Zipline fallback
+                if (metadataInfo.artUrl == null && needAlbumArtBytes.value) {
+                    val bitmap = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                        ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+
+                    if (bitmap != null) {
+                        onAlbumArt(SessionArtImage.AndroidBitmap(bitmap))
+                    }
+                }
             }
 
             @Synchronized
             override fun onPlaybackStateChanged(state: PlaybackState?) {
                 state ?: return
 
-                val (playbackInfo, ignoreScrobble) = transformPlaybackState(
+                val [playbackInfo, ignoreScrobble] = transformPlaybackState(
                     trackInfo,
                     state,
                     scrobbleSpotifyRemote.value

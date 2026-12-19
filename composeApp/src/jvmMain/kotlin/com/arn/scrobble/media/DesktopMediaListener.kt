@@ -2,12 +2,10 @@ package com.arn.scrobble.media
 
 import co.touchlab.kermit.Logger
 import com.arn.scrobble.PanoNativeComponents
-import com.arn.scrobble.api.steelseries.SteelSeriesReceiverServer
 import com.arn.scrobble.discordrpc.DiscordRpc
 import com.arn.scrobble.utils.DesktopStuff
 import com.arn.scrobble.utils.PanoNotifications
 import com.arn.scrobble.utils.PlatformStuff
-import com.arn.scrobble.utils.Stuff
 import com.arn.scrobble.utils.Stuff.stateInWithCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -22,8 +20,6 @@ class DesktopMediaListener(
     scope: CoroutineScope,
     scrobbleQueue: ScrobbleQueue,
 ) : MediaListener(scope, scrobbleQueue) {
-
-    override val notifyTimelineUpdates = true
 
     private var sessionInfos: List<SessionInfo> = emptyList()
 
@@ -55,6 +51,12 @@ class DesktopMediaListener(
                     platformActiveSessionsChanged(sessionInfos)
                 }
         }
+
+        scope.launch {
+            needAlbumArtBytes.collect {
+                PanoNativeComponents.needAlbumArtWindows(it)
+            }
+        }
     }
 
     override fun shouldScrobble(rawAppId: String): Boolean {
@@ -63,7 +65,6 @@ class DesktopMediaListener(
         return should
     }
 
-
     fun platformActiveSessionsChanged(sessions: List<SessionInfo>) {
         this.sessionInfos = sessions
         Logger.i { "controllers: " + sessions.joinToString { it.rawAppId } }
@@ -71,19 +72,25 @@ class DesktopMediaListener(
         val normalizedAppIdsToNames = sessions
             .associate { DesktopStuff.normalizeAppId(it.rawAppId) to it.appName }
 
-        val unseenAppItems = normalizedAppIdsToNames
-            .filter { (appId, name) -> appId !in seenApps.value }
+        val newAppItems = normalizedAppIdsToNames
+            .filter { [appId, name] ->
+                val prevName = seenApps.value[appId]
+                prevName == null || prevName != name
+            }
 
-        if (unseenAppItems.isNotEmpty() && scrobblerEnabled.value) {
+        if (newAppItems.isNotEmpty() && scrobblerEnabled.value) {
             scope.launch {
-                PlatformStuff.mainPrefs.updateData { it.copy(seenApps = it.seenApps + unseenAppItems) }
+                PlatformStuff.mainPrefs.updateData {
+                    newAppItems
+                        .forEach { [appId, friendlyLabel] ->
+                            if (appId !in it.seenApps)
+                                PanoNotifications.notifyAppDetected(appId, friendlyLabel)
+                        }
 
-                unseenAppItems.forEach { (appId, friendlyLabel) ->
-                    PanoNotifications.notifyAppDetected(appId, friendlyLabel)
+                    it.copy(seenApps = it.seenApps + newAppItems)
                 }
             }
         }
-
 
         val shouldScrobbleSessions = sessions.filter { shouldScrobble(it.rawAppId) }
         val newSessions = shouldScrobbleSessions.filter { it.rawAppId !in sessionTrackers }
@@ -98,13 +105,6 @@ class DesktopMediaListener(
 
         // Now remove old sessions that are no longer active.
         val shouldScrobbleSessionsAppIds = shouldScrobbleSessions.map { it.rawAppId }.toSet()
-
-        // stop server when tidal stops
-        if (!(Stuff.PACKAGE_TIDAL_WIN in shouldScrobbleSessionsAppIds ||
-                    Stuff.PACKAGE_TIDAL_WIN_EXE in shouldScrobbleSessionsAppIds ||
-                    Stuff.PACKAGE_TIDAL_WIN_STORE in shouldScrobbleSessionsAppIds)
-        )
-            SteelSeriesReceiverServer.stopServer()
 
         removeSessions(shouldScrobbleSessionsAppIds)
     }
@@ -149,7 +149,7 @@ class DesktopMediaListener(
 
         val sessionTracker = sessionTrackers[uniqueAppId] ?: return
 
-        var (metadata, ignoreScrobble) = transformMediaMetadata(
+        var [metadata, ignoreScrobble] = transformMediaMetadata(
             sessionTracker.trackInfo,
             metadata
         )
@@ -168,7 +168,7 @@ class DesktopMediaListener(
     ) {
         val sessionTracker = sessionTrackers[uniqueAppId] ?: return
 
-        if (sessionTracker.lastDuration <= 0 &&
+        if (sessionTracker.trackInfo.durationMillis <= 0 &&
             sessionTracker.trackInfo.isPlaying &&
             playbackInfo.state == CommonPlaybackState.Playing &&
             playbackInfo.position == 0L
@@ -177,7 +177,7 @@ class DesktopMediaListener(
             return
         }
 
-        val (commonPlaybackInfo, ignoreScrobble) =
+        val [commonPlaybackInfo, ignoreScrobble] =
             transformPlaybackState(
                 sessionTracker.trackInfo,
                 playbackInfo,
@@ -187,6 +187,12 @@ class DesktopMediaListener(
                     true
             )
         sessionTracker.playbackStateChanged(commonPlaybackInfo, ignoreScrobble)
+    }
+
+    fun platformArtChanged(uniqueAppId: String, image: SessionArtImage) {
+        if (needAlbumArtBytes.value) {
+            sessionTrackers[uniqueAppId]?.onAlbumArt(image)
+        }
     }
 
     inner class DesktopSessionTracker(
@@ -201,11 +207,6 @@ class DesktopMediaListener(
 
         override fun skip() {
             PanoNativeComponents.skip(trackInfo.notiKey)
-        }
-
-        override fun pause() {
-            super.pause()
-            DiscordRpc.paused(trackInfo.hash)
         }
 
         override fun stop() {

@@ -3,6 +3,7 @@ package com.arn.scrobble.main
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.window.WindowDraggableArea
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,7 +21,10 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.pollSystemTheme
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.LocalWindowExceptionHandlerFactory
 import androidx.compose.ui.window.WindowDecoration
+import androidx.compose.ui.window.WindowExceptionHandler
+import androidx.compose.ui.window.WindowExceptionHandlerFactory
 import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
@@ -43,7 +47,7 @@ import com.arn.scrobble.pref.AppItem
 import com.arn.scrobble.themes.AppTheme
 import com.arn.scrobble.themes.DayNightMode
 import com.arn.scrobble.ui.SerializableWindowState
-import com.arn.scrobble.updates.runUpdateAction
+import com.arn.scrobble.ui.TouchDragHook
 import com.arn.scrobble.utils.DesktopStuff
 import com.arn.scrobble.utils.DesktopStuff.migrateAppImageDesktopFile
 import com.arn.scrobble.utils.LocaleUtils
@@ -96,6 +100,9 @@ import java.io.FileOutputStream
 import java.io.PrintStream
 import java.lang.reflect.Constructor
 import java.util.Locale
+import javax.imageio.spi.IIORegistry
+import javax.imageio.spi.ImageReaderSpi
+import javax.imageio.spi.ImageWriterSpi
 import javax.swing.SwingUtilities
 import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.milliseconds
@@ -104,16 +111,22 @@ import kotlin.time.Duration.Companion.minutes
 
 @OptIn(InternalResourceApi::class)
 private fun initHeadlessResourceEnvironment() {
+    val localeConstructor = Class.forName(
+        "org.jetbrains.compose.resources.ResourceLocale"
+    ).getDeclaredConstructor(
+        LanguageQualifier::class.java,
+        ScriptQualifier::class.java,
+        RegionQualifier::class.java
+    )
+    localeConstructor.isAccessible = true
 
-    val constructor: Constructor<ResourceEnvironment> = ResourceEnvironment::class.java
+    val environmentConstructor: Constructor<ResourceEnvironment> = ResourceEnvironment::class.java
         .getDeclaredConstructor(
-            LanguageQualifier::class.java,
-            ScriptQualifier::class.java,
-            RegionQualifier::class.java,
+            List::class.java,
             ThemeQualifier::class.java,
             DensityQualifier::class.java
         )
-    constructor.isAccessible = true
+    environmentConstructor.isAccessible = true
 
     var lastLocale: Locale? = null
     var lastResourceEnvironment: ResourceEnvironment? = null
@@ -122,24 +135,35 @@ private fun initHeadlessResourceEnvironment() {
         val locale = Locale.getDefault()
         if (locale != lastLocale || lastResourceEnvironment == null) {
             lastLocale = locale
-            lastResourceEnvironment = constructor.newInstance(
-                LanguageQualifier(locale.language),
-                ScriptQualifier(locale.script),
-                RegionQualifier(locale.country),
-                ThemeQualifier.LIGHT, // safe default, no Skiko needed
-                DensityQualifier.MDPI  // safe default, no Swing needed
+            lastResourceEnvironment = environmentConstructor.newInstance(
+                listOf(
+                    localeConstructor.newInstance(
+                        LanguageQualifier(locale.language),
+                        ScriptQualifier(locale.script),
+                        RegionQualifier(locale.country)
+                    )
+                ),
+                ThemeQualifier.LIGHT,
+                DensityQualifier.MDPI
             )
         }
 
         return lastResourceEnvironment
     }
 
-    // The file-level var compiles to a static field on the facade class
-    // ResourceEnvironmentKt is the facade for ResourceEnvironment.kt
     val facadeClass = Class.forName("org.jetbrains.compose.resources.ResourceEnvironmentKt")
     val field = facadeClass.getDeclaredField("getResourceEnvironment")
     field.isAccessible = true
     field.set(null, ::environmentFn)
+}
+
+private fun deregisterJpeg() {
+    val reg = IIORegistry.getDefaultInstance()
+    fun jpeg(spi: Any) = spi.javaClass.name.startsWith("com.sun.imageio.plugins.jpeg.")
+    reg.getServiceProviders(ImageWriterSpi::class.java, false)
+        .asSequence().filter { jpeg(it) }.toList().forEach { reg.deregisterServiceProvider(it) }
+    reg.getServiceProviders(ImageReaderSpi::class.java, false)
+        .asSequence().filter { jpeg(it) }.toList().forEach { reg.deregisterServiceProvider(it) }
 }
 
 private fun init() {
@@ -215,6 +239,9 @@ fun main(args: Array<String>) {
 
     init()
     initHeadlessResourceEnvironment()
+    deregisterJpeg()
+    if (initialPrefs.desktopTouchMode)
+        TouchDragHook.touchMode = true // before the ui starts
 
     // ------------------------------- shutdown hook
 
@@ -242,7 +269,7 @@ fun main(args: Array<String>) {
         ?: ""
 
     combine(
-        PanoNotifications.playingTrackTrayInfo,
+        PanoNotifications.playingTrackStates,
         DiscordRpc.wasSuccessful,
         Stuff.globalUpdateAction,
     ) { playingTrackInfo, discordRpcSuccessful, updateAction ->
@@ -279,7 +306,7 @@ fun main(args: Array<String>) {
 
         // tracks
 
-        playingTrackInfo.forEach { (notiKey, playingTrackState) ->
+        playingTrackInfo.forEach { [notiKey, playingTrackState] ->
             when (playingTrackState) {
                 is PlayingTrackNotifyEvent.TrackPlaying -> {
                     val scrobbleData = playingTrackState.scrobbleData
@@ -418,7 +445,7 @@ fun main(args: Array<String>) {
     }
 
     Stuff.appScope.launch {
-        // init this to prevent a white flash and fix the tray menu window size
+        // init this to prevent a white flash
         VariantStuff.billingRepository.licenseState
             .filterNot { it == LicenseState.UNKNOWN }
             .first()
@@ -428,7 +455,7 @@ fun main(args: Array<String>) {
         if (DesktopStuff.IS_LINUX)
             migrateAppImageDesktopFile()
 
-        if (!DesktopStuff.noUpdateCheck && initialPrefs.autoUpdates) {
+        if (!PlatformStuff.noUpdateCheck && initialPrefs.autoUpdates) {
             // this app runs at startup, so wait for an internet connection
             delay(1.minutes)
             UpdaterWork.schedule(true)
@@ -475,6 +502,20 @@ fun main(args: Array<String>) {
             }
 
             firstCompositionDone = true
+        }
+
+        val crashHandler = remember {
+            WindowExceptionHandlerFactory {
+                WindowExceptionHandler { throwable ->
+                    val defaultMsg = "Unhandled exception"
+                    Logger.e(defaultMsg, throwable)
+                    PanoNativeComponents.notify(
+                        throwable.cause?.message ?: defaultMsg,
+                        throwable.message ?: defaultMsg
+                    )
+                    exitApplication()
+                }
+            }
         }
 
         // restore window state
@@ -558,23 +599,21 @@ fun main(args: Array<String>) {
             fun isBlur() = isBlur.value &&
                     VariantStuff.billingRepository.licenseState.value == LicenseState.VALID
 
-            SwingWindow(
-                onCloseRequest = { windowShown = false },
-                state = windowState,
-                title = BuildKonfig.APP_NAME,
-                visible = windowShown,
-                transparent = isTranslucentAwtWindow,
-                decoration = if (isTranslucentAwtWindow)
-                    WindowDecoration.Undecorated()
-                else
-                    WindowDecoration.SystemDefault,
-                icon = painterResource(Res.drawable.ic_launcher_with_bg),
-                init = { window ->
-
-                    if (!BuildKonfig.DEBUG) {
-                        window.exceptionHandler = null
-                    }
-
+            CompositionLocalProvider(
+                LocalWindowExceptionHandlerFactory provides crashHandler
+            ) {
+                SwingWindow(
+                    onCloseRequest = { windowShown = false },
+                    state = windowState,
+                    title = BuildKonfig.APP_NAME,
+                    visible = windowShown,
+                    transparent = isTranslucentAwtWindow,
+                    decoration = if (isTranslucentAwtWindow)
+                        WindowDecoration.Undecorated(12.dp)
+                    else
+                        WindowDecoration.SystemDefault,
+                    icon = painterResource(Res.drawable.ic_launcher_with_bg),
+                    init = { window ->
 
 //                    if (isBlur && !isTranslucentAwtWindow) {
 //                        window.background = java.awt.Color.BLACK
@@ -582,130 +621,131 @@ fun main(args: Array<String>) {
 //                        window.hackContentPane()
 //                    }
 
-                    if (DesktopStuff.IS_WINDOWS && !isBlur() || !DesktopStuff.IS_WINDOWS) {
-                        SwingUtilities.invokeLater {
-                            PanoNativeComponents.applyWindowEffects(
-                                window.windowHandle,
-                                isDark(),
-                                isBlur()
-                            )
+                        if (DesktopStuff.IS_WINDOWS && !isBlur() || !DesktopStuff.IS_WINDOWS) {
+                            SwingUtilities.invokeLater {
+                                PanoNativeComponents.applyWindowEffects(
+                                    window.windowHandle,
+                                    isDark(),
+                                    isBlur()
+                                )
+                            }
                         }
                     }
-                }
-            ) {
-                LaunchedEffect(Unit) {
-                    openOrQuitTrigger
-                        .filter { it == OpenOrQuitAction.OPEN }
-                        .collect {
-                            window.isMinimized = false
-                            window.toFront()
+                ) {
+                    LaunchedEffect(Unit) {
+                        openOrQuitTrigger
+                            .filter { it == OpenOrQuitAction.OPEN }
+                            .collect {
+                                window.isMinimized = false
+                                window.toFront()
+                            }
+                    }
+
+                    val swingDensity = LocalDensity.current
+
+                    AppTheme {
+                        val composeDensity = LocalDensity.current
+
+                        val densityMultiplier = if (DesktopStuff.IS_WINDOWS)
+                            1f
+                        else
+                            composeDensity.density / swingDensity.density
+
+                        LifecycleStartEffect(Unit) {
+                            window.minimumSize = Dimension(
+                                (minDim * densityMultiplier).toInt(),
+                                (minDim * densityMultiplier).toInt()
+                            )
+
+                            onStopOrDispose { }
                         }
-                }
 
-                val swingDensity = LocalDensity.current
+                        if (DesktopStuff.IS_WINDOWS) {
+                            var applyBlurFix by remember { mutableStateOf(isBlur()) }
+                            val windowFocused = LocalWindowInfo.current.isWindowFocused
 
-                AppTheme {
-                    val composeDensity = LocalDensity.current
+                            if (applyBlurFix && windowFocused) {
+                                PanoNativeComponents.applyWindowEffects(
+                                    window.windowHandle,
+                                    isDark(),
+                                    true
+                                )
+                                applyBlurFix = false
+                            }
 
-                    val densityMultiplier = if (DesktopStuff.IS_WINDOWS)
-                        1f
-                    else
-                        composeDensity.density / swingDensity.density
+                            LaunchedEffect(Unit) {
+                                combine(
+                                    dayNightPref,
+                                    PanoNativeComponents.onDarkModeChangeFlow.filterNotNull()
+                                ) { dayNight, isDarkMode ->
+                                    dayNight == DayNightMode.DARK ||
+                                            dayNight == DayNightMode.SYSTEM && isDarkMode
+                                }
+                                    .drop(1)
+                                    .collect { isDark ->
+                                        PanoNativeComponents.applyWindowEffects(
+                                            window.windowHandle,
+                                            isDark,
+                                            false
+                                        )
+                                    }
+                            }
+                        }
 
-                    LifecycleStartEffect(Unit) {
-                        window.minimumSize = Dimension(
-                            (minDim * densityMultiplier).toInt(),
-                            (minDim * densityMultiplier).toInt()
+                        @Composable
+                        fun draggableWrapper(it: @Composable ((windowTitleActions: WindowTitleActions) -> Unit)) {
+                            val windowTitleActions = remember {
+                                object : WindowTitleActions {
+                                    override fun minimize() {
+                                        windowState.isMinimized = true
+                                    }
+
+                                    override fun maximizeRestore() {
+                                        windowState.placement =
+                                            if (windowState.placement == WindowPlacement.Maximized)
+                                                WindowPlacement.Floating
+                                            else
+                                                WindowPlacement.Maximized
+                                    }
+
+                                    override fun close() {
+                                        windowShown = false
+                                    }
+                                }
+                            }
+
+                            WindowDraggableArea(
+                                modifier = Modifier
+                                    .pointerHoverIcon(PointerIcon(Cursor(Cursor.MOVE_CURSOR)))
+                                    .pointerInput(Unit) {
+                                        detectTapGestures(
+                                            onDoubleTap = { windowTitleActions.maximizeRestore() }
+                                        )
+                                    }
+                            ) {
+                                it(windowTitleActions)
+                            }
+                        }
+
+                        // https://youtrack.jetbrains.com/issue/CMP-8821/LocalWindowInfo.current.containerSize-is-first-initialized-to-00
+                        val initialNavigationType = remember {
+                            val w = windowState.size.width / densityMultiplier
+                            when {
+                                w >= WIDTH_DP_EXPANDED_LOWER_BOUND.dp
+                                    -> PanoNavigationType.PERMANENT_NAVIGATION_DRAWER
+
+                                w >= WIDTH_DP_MEDIUM_LOWER_BOUND.dp
+                                    -> PanoNavigationType.NAVIGATION_RAIL
+
+                                else -> PanoNavigationType.BOTTOM_NAVIGATION
+                            }
+                        }
+
+                        PanoAppContent(
+                            draggableWrapper = if (isTranslucentAwtWindow) ::draggableWrapper else null,
+                            fallbackNavigationType = initialNavigationType
                         )
-
-                        onStopOrDispose { }
                     }
-
-                    if (DesktopStuff.IS_WINDOWS) {
-                        var applyBlurFix by remember { mutableStateOf(isBlur()) }
-                        val windowFocused = LocalWindowInfo.current.isWindowFocused
-
-                        if (applyBlurFix && windowFocused) {
-                            PanoNativeComponents.applyWindowEffects(
-                                window.windowHandle,
-                                isDark(),
-                                true
-                            )
-                            applyBlurFix = false
-                        }
-
-                        LaunchedEffect(Unit) {
-                            combine(
-                                dayNightPref,
-                                PanoNativeComponents.onDarkModeChangeFlow.filterNotNull()
-                            ) { dayNight, isDarkMode ->
-                                dayNight == DayNightMode.DARK ||
-                                        dayNight == DayNightMode.SYSTEM && isDarkMode
-                            }
-                                .drop(1)
-                                .collect { isDark ->
-                                    PanoNativeComponents.applyWindowEffects(
-                                        window.windowHandle,
-                                        isDark,
-                                        false
-                                    )
-                                }
-                        }
-                    }
-
-                    @Composable
-                    fun draggableWrapper(it: @Composable ((windowTitleActions: WindowTitleActions) -> Unit)) {
-                        val windowTitleActions = remember {
-                            object : WindowTitleActions {
-                                override fun minimize() {
-                                    windowState.isMinimized = true
-                                }
-
-                                override fun maximizeRestore() {
-                                    windowState.placement =
-                                        if (windowState.placement == WindowPlacement.Maximized)
-                                            WindowPlacement.Floating
-                                        else
-                                            WindowPlacement.Maximized
-                                }
-
-                                override fun close() {
-                                    windowShown = false
-                                }
-                            }
-                        }
-
-                        WindowDraggableArea(
-                            modifier = Modifier
-                                .pointerHoverIcon(PointerIcon(Cursor(Cursor.MOVE_CURSOR)))
-                                .pointerInput(Unit) {
-                                    detectTapGestures(
-                                        onDoubleTap = { windowTitleActions.maximizeRestore() }
-                                    )
-                                }
-                        ) {
-                            it(windowTitleActions)
-                        }
-                    }
-
-                    // https://youtrack.jetbrains.com/issue/CMP-8821/LocalWindowInfo.current.containerSize-is-first-initialized-to-00
-                    val initialNavigationType = remember {
-                        val w = windowState.size.width / densityMultiplier
-                        when {
-                            w >= WIDTH_DP_EXPANDED_LOWER_BOUND.dp
-                                -> PanoNavigationType.PERMANENT_NAVIGATION_DRAWER
-
-                            w >= WIDTH_DP_MEDIUM_LOWER_BOUND.dp
-                                -> PanoNavigationType.NAVIGATION_RAIL
-
-                            else -> PanoNavigationType.BOTTOM_NAVIGATION
-                        }
-                    }
-
-                    PanoAppContent(
-                        draggableWrapper = if (isTranslucentAwtWindow) ::draggableWrapper else null,
-                        fallbackNavigationType = initialNavigationType
-                    )
                 }
             }
         }
@@ -720,7 +760,7 @@ private suspend fun trayMenuClickListener(
         val splits = id.split(":", limit = 2)
         val itemId = splits.first().let { PanoTrayUtils.ItemId.valueOf(it) }
         val suffix = splits.getOrNull(1)
-        val playingTrackTrayInfo = PanoNotifications.playingTrackTrayInfo.value
+        val playingTrackTrayInfo = PanoNotifications.playingTrackStates.value
 
         when (itemId) {
             PanoTrayUtils.ItemId.Exit -> {
@@ -733,9 +773,7 @@ private suspend fun trayMenuClickListener(
             }
 
             PanoTrayUtils.ItemId.Update -> {
-                Stuff.globalUpdateAction.value?.let {
-                    runUpdateAction(it)
-                }
+                Stuff.globalUpdateAction.value?.action()
             }
 
             PanoTrayUtils.ItemId.Error -> {
@@ -762,7 +800,6 @@ private suspend fun trayMenuClickListener(
                             PlayingTrackNotifyEvent.TrackLovedUnloved(
                                 hash = scrobblingState.hash,
                                 scrobbleData = scrobblingState.scrobbleData,
-                                msid = scrobblingState.msid,
                                 notiKey = scrobblingState.notiKey,
                                 loved = !scrobblingState.userLoved
                             )

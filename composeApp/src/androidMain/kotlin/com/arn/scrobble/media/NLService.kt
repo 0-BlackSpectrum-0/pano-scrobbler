@@ -12,6 +12,7 @@ import co.touchlab.kermit.Logger
 import com.arn.scrobble.BuildKonfig
 import com.arn.scrobble.R
 import com.arn.scrobble.api.lastfm.ScrobbleData
+import com.arn.scrobble.discordrpc.DiscordRpc
 import com.arn.scrobble.logger.JavaUtilFileLogger
 import com.arn.scrobble.utils.AndroidStuff
 import com.arn.scrobble.utils.AndroidStuff.toast
@@ -111,15 +112,18 @@ class NLService : NotificationListenerService() {
         }
 
         coroutineScope.launch {
-            PlatformStuff.mainPrefs.data.map { it.notiPersistent }
-                .distinctUntilChanged()
-                .collect { notiPersistent ->
-                    if (notiPersistent) {
-                        PanoNotifications.startFgs(this@NLService)
-                    } else {
-                        PanoNotifications.stopFgs(this@NLService)
+            if (AndroidStuff.mandatoryPersistentNoti)
+                PanoNotifications.startFgs(this@NLService)
+            else
+                PlatformStuff.mainPrefs.data.map { it.notiPersistent }
+                    .distinctUntilChanged()
+                    .collect { notiPersistent ->
+                        if (notiPersistent) {
+                            PanoNotifications.startFgs(this@NLService)
+                        } else {
+                            PanoNotifications.stopFgs(this@NLService)
+                        }
                     }
-                }
         }
 
         val sessManager = getSystemService(MediaSessionManager::class.java)!!
@@ -142,7 +146,7 @@ class NLService : NotificationListenerService() {
                 )
             )
         } catch (exception: SecurityException) {
-            Logger.w(exception) { "Failed to start media controller" }
+            Logger.e(exception) { "Failed to start media controller" }
             // Try to unregister it, just in case.
             try {
                 sessManager.removeOnActiveSessionsChangedListener(sessListener!!)
@@ -152,7 +156,7 @@ class NLService : NotificationListenerService() {
             // Media controller needs notification listener service permissions.
         }
 
-//      Don't instantiate BillingRepository in this service, it causes unexplained ANRs
+//      Don't connect to the heavyweight google play billing in this process
 
         if (BuildKonfig.DEBUG && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             AndroidStuff.getScrobblerExitReasons().let {
@@ -165,6 +169,8 @@ class NLService : NotificationListenerService() {
         coroutineScope.launch {
             listenForPlayingTrackEvents(scrobbleQueue, sessListener!!)
         }
+
+        DiscordRpc.start()
 
         Logger.i { "init" }
     }
@@ -252,7 +258,7 @@ class NLService : NotificationListenerService() {
                     )
 
                     if (artistTitlePair != null) {
-                        val (artist, title) = artistTitlePair
+                        val [artist, title] = artistTitlePair
                         ScrobbleData(
                             artist = artist,
                             track = title,
@@ -341,7 +347,7 @@ class NLService : NotificationListenerService() {
             trackNumber = 0,
             durationMillis = scrobbleData.duration ?: 0L,
             normalizedUrlHost = null,
-            artUrl = null,
+            extraTags = emptyMap(),
             setPlayStartTime = false
         )
 

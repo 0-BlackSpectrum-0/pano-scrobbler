@@ -42,48 +42,52 @@ class AutomationProvider : ContentProvider() {
         selectionArgs: Array<out String?>?,
         sortOrder: String?
     ): Cursor {
-        val command = uri.pathSegments?.first() ?: return createCursor(false)
-        val arg = uri.pathSegments.getOrNull(1)
+        try {
+            val command = uri.pathSegments?.firstOrNull() ?: return createCursor(false)
+            val arg = uri.pathSegments.getOrNull(1)
 
-        if (command == Automation.ANDROID_NOW_PLAYING) {
-            return if (callingPackage == BuildKonfig.APP_ID) {
-                nowPlayingDataCursor()
-            } else {
-                MatrixCursor(arrayOf("result"))
-            }
-        } else if (command == Automation.ANDROID_REQUEST_REBIND) {
-            return if (callingPackage == BuildKonfig.APP_ID) {
-                requestRebind()
-            } else {
-                MatrixCursor(arrayOf("result"))
-            }
-        }
-
-        val callingPackage = callingPackage ?: return createCursor(false)
-
-        val wasSuccessful = Automation.executeAction(
-            command,
-            arg,
-            callingPackage
-        )
-
-        if (wasSuccessful) {
-            if (command == Automation.ENABLE || command == Automation.DISABLE) {
-                if (command == Automation.ENABLE) {
+            if (command == Automation.ANDROID_NOW_PLAYING) {
+                return if (callingPackage == BuildKonfig.APP_ID) {
+                    nowPlayingDataCursor()
+                } else {
+                    MatrixCursor(arrayOf("result"))
+                }
+            } else if (command == Automation.ANDROID_REQUEST_REBIND) {
+                return if (callingPackage == BuildKonfig.APP_ID) {
                     requestRebind()
+                } else {
+                    MatrixCursor(arrayOf("result"))
+                }
+            }
+
+            val callingPackage = callingPackage ?: return createCursor(false)
+
+            val wasSuccessful = Automation.executeAction(
+                command,
+                arg,
+                callingPackage
+            )
+
+            if (wasSuccessful) {
+                if (command == Automation.ENABLE || command == Automation.DISABLE) {
+                    if (command == Automation.ENABLE) {
+                        requestRebind()
+                    }
+
+                    runBlocking(Dispatchers.Main.immediate) {
+                        MasterSwitchQS.requestListeningState(context ?: return@runBlocking)
+                    }
                 }
 
                 runBlocking(Dispatchers.Main.immediate) {
-                    MasterSwitchQS.requestListeningState(context ?: return@runBlocking)
+                    context?.toast(command)
                 }
             }
 
-            runBlocking(Dispatchers.Main.immediate) {
-                context?.toast(command)
-            }
+            return createCursor(wasSuccessful)
+        } catch (e: Exception) {
+            return createCursor(false)
         }
-
-        return createCursor(wasSuccessful)
     }
 
     private fun createCursor(successful: Boolean): Cursor {

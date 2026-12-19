@@ -16,14 +16,14 @@ actual suspend fun AppListVM.load(
 ) {
     val seenApps = PlatformStuff.mainPrefs.data.map { it.seenApps }.first()
 
-    val (selectedList, unselectedList) = seenApps.asSequence()
-        .filter { (appId, friendlyLabel) ->
+    val [selectedList, unselectedList] = seenApps.asSequence()
+        .filter { [appId, friendlyLabel] ->
             packagesOverride?.contains(appId) ?: true
         }
-        .sortedBy { (appId, friendlyLabel) ->
+        .sortedBy { [appId, friendlyLabel] ->
             friendlyLabel.lowercase()
         }
-        .map { (appId, friendlyLabel) ->
+        .map { [appId, friendlyLabel] ->
             AppItem(
                 appId = appId,
                 label = friendlyLabel,
@@ -40,7 +40,7 @@ actual suspend fun AppListVM.load(
             // sort in alphabetical order, but put blocked hostnames at the end
             .sortedBy { it.lowercase() }
             .partition { it !in blockedHostnames }
-            .let { (unblocked, blocked) ->
+            .let { [unblocked, blocked] ->
                 unblocked + blocked
             }
 

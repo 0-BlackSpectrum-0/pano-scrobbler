@@ -99,7 +99,12 @@ actual object PlatformStuff {
     actual val supportsSpotifyRemote
         get() = !isTv
 
+    actual const val supportsMediaUserRating = true
+
     actual const val isDesktop = false
+    actual val touchMode get() = !isTv
+
+    actual val noUpdateCheck = !VariantStuff.isNonPlay
 
     actual suspend fun checkScrobblerState(requestRebind: Boolean): ScrobblerState {
         // check NLS enabled
@@ -140,7 +145,8 @@ actual object PlatformStuff {
         }
 
         if (!nlsRunning) {
-            val fgNoti = mainPrefs.data.map { it.notiPersistent }.first()
+            val fgNoti = AndroidStuff.mandatoryPersistentNoti ||
+                    mainPrefs.data.map { it.notiPersistent }.first()
 
             // check kill reason
             val killedReason = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)

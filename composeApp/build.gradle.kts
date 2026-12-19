@@ -79,6 +79,7 @@ kotlin {
     sourceSets {
 
         androidMain.dependencies {
+            implementation(libs.core)
             implementation(libs.kotlinx.coroutines.android)
             implementation(libs.activity.compose)
             implementation(libs.work.runtime)
@@ -131,6 +132,7 @@ kotlin {
 
         commonTest.dependencies {
             implementation(kotlin("test"))
+            implementation("io.ktor:ktor-client-mock:${libs.versions.ktor.get()}")
         }
 
         jvmMain.dependencies {
@@ -191,7 +193,7 @@ buildkonfig {
         val lastfmSecret = localProperties.getProperty("lastfm.secret")
             ?: throw IllegalStateException("lastfm.secret not found in local.properties")
 
-        val spotifyRefreshToken = localProperties.getProperty("spotify.refreshToken") ?: ""
+        val spotifyRefreshToken = localProperties.getProperty("spotify.refreshToken")
 
         buildConfigField(
             STRING,
@@ -208,8 +210,8 @@ buildkonfig {
         buildConfigField(
             STRING,
             "SPOTIFY_REFRESH_TOKEN",
-            if (spotifyRefreshToken.isNotEmpty()) xor(spotifyRefreshToken, APP_ID) else "",
-            const = false
+            spotifyRefreshToken?.takeIf { it.isNotEmpty() }?.let { xor(it, APP_ID) } ?: "",
+            const = true
         )
 
     }

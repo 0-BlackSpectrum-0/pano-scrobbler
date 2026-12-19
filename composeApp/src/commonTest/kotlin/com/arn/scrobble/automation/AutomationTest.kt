@@ -48,9 +48,9 @@ class AutomationTest {
         val trackPlaying = PlayingTrackNotifyEvent.TrackPlaying(
             notiKey = "key_1",
             scrobbleData = scrobbleData,
-            msid = "msid_1",
             origScrobbleData = scrobbleData,
             hash = 12345,
+            localAlbumArtHash = 0L,
             nowPlaying = true,
             userLoved = false,
             artUrlState = PlayingTrackInfo.ArtUrlState(null),

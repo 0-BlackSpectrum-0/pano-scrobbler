@@ -35,7 +35,7 @@ class BillingRepository(
     private val setLastCheckTime: suspend (Long) -> Unit,
     private val setReceipt: suspend (String?, String?) -> Unit,
 
-    httpPost: suspend (url: String, body: String) -> String,
+    httpPost: suspend (url: String, formParameters: Map<String, String>, body: String) -> String,
     deviceIdentifier: () -> String,
     openInBrowser: (url: String) -> Unit,
     private val context: Context,
@@ -51,7 +51,7 @@ class BillingRepository(
             link = null
         ),
     )
-    override val needsActivationCode = false
+    override val isNonPlay = false
     private lateinit var playStoreBillingClient: BillingClient
     private val PENDING_PURCHASE_NOTIFY_THRESHOLD = 60 * 1000L
 
@@ -150,18 +150,18 @@ class BillingRepository(
                 }
 
                 Purchase.PurchaseState.PENDING -> {
-                    if (productId in purchase.products) {
+                    if (purchase.productsList.any { it.productId == productId }) {
                         // This doesn't go away after the slow card gets declined. So, only notify recent purchases
                         if (System.currentTimeMillis() - purchase.purchaseTime < PENDING_PURCHASE_NOTIFY_THRESHOLD)
-                            _licenseError.emit(LicenseError.PENDING)
+                            _licenseError.emit(LicenseError.Pending)
                     }
                 }
             }
         }
 
-        if (validPurchases.isEmpty() || !validPurchases.any { productId in it.products }) {
+        if (validPurchases.isEmpty() || !validPurchases.any { it.productsList.any { it.productId == productId } }) {
             if (licenseState.value == LicenseState.VALID) {
-                val (receipt, signature) = receipt.first()
+                val [receipt, signature] = receipt.first()
 
                 val clearReceipt: Boolean
                 if (receipt != null && signature != null && verifyPurchase(receipt, signature)) {
@@ -211,7 +211,7 @@ class BillingRepository(
                                 }
 
                                 BillingClient.BillingResponseCode.ITEM_NOT_OWNED -> {
-                                    if (productId in purchase.products) {
+                                    if (purchase.productsList.any { it.productId == productId }) {
                                         Logger.d(tag = TAG) { "Purchase not owned: ${purchase.originalJson}" }
 
                                         scope.launch {
@@ -313,6 +313,8 @@ class BillingRepository(
     override suspend fun checkAndStoreLicense(receipt: String) {
     }
 
+    override suspend fun githubOauthFlow() = throw NotImplementedError("Not available")
+
     // Cannot access 'BillingClientStateListener' which is a supertype of 'BillingRepository'. This may be forbidden soon. Check the module classpath for missing or conflicting dependencies.
     private val clientStateListener = object : BillingClientStateListener {
         override fun onBillingSetupFinished(billingResult: BillingResult) {
@@ -325,7 +327,7 @@ class BillingRepository(
                 }
 
                 BillingClient.BillingResponseCode.BILLING_UNAVAILABLE -> {
-                    Logger.w(tag = TAG) { "BILLING_UNAVAILABLE" }
+                    Logger.e(tag = TAG) { "BILLING_UNAVAILABLE" }
                     //Some apps may choose to make decisions based on this knowledge.
                 }
 

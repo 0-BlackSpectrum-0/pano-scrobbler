@@ -65,6 +65,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import org.jetbrains.compose.resources.stringResource
 import pano_scrobbler.composeapp.generated.resources.Res
+import pano_scrobbler.composeapp.generated.resources.always_enabled
 import pano_scrobbler.composeapp.generated.resources.ambient_apps
 import pano_scrobbler.composeapp.generated.resources.artist_splitting_exceptions
 import pano_scrobbler.composeapp.generated.resources.empty_apps_list
@@ -129,7 +130,7 @@ fun AppListScreen(
     ResultEffect<FabClickedResult> {
         if (hasLoaded) {
             val all = (viewModel.appList.value.musicPlayers + viewModel.appList.value.otherApps)
-            val (checked, unchecked) = all.partition {
+            val [checked, unchecked] = all.partition {
                 viewModel.selectedPackages.value.contains(it.appId)
             }
 
@@ -210,7 +211,7 @@ fun AppListScreen(
                                     } else {
                                         pref.getRegexPresetApps(p) - thisAllowList
                                     }
-                                }.mapKeys { (k, v) -> k.name }
+                                }.mapKeys { [k, v] -> k.name }
 
                             pref.copy(regexPresetsApps = updatedRegexPresetsApps)
                         }
@@ -405,7 +406,7 @@ fun AppListScreen(
                             text = stringResource(
                                 Res.string.supports_ambient_apps,
                                 stringResource(Res.string.ambient_apps),
-                            ) + "\n" + stringResource(Res.string.supports_ambient_apps_desc),
+                            ) + " • " + stringResource(Res.string.supports_ambient_apps_desc),
                         )
                     }
                 }
@@ -437,8 +438,8 @@ fun AppListScreen(
                     if (pluginsNeededExpanded) {
                         items(
                             viewModel.pluginsNeeded,
-                            key = { (appName, _) -> "plugin_$appName" }
-                        ) { (appName, pluginUrl) ->
+                            key = { [appName, _] -> "plugin_$appName" }
+                        ) { [appName, pluginUrl] ->
                             ListItem(
                                 onClick = {
                                     PlatformStuff.openInBrowser(pluginUrl)
@@ -549,6 +550,16 @@ fun AppListScreen(
                                     .wrapContentWidth()
                             )
                         }
+                    }
+                }
+            }
+
+            if (saveType is AppListSaveType.RegexPresetApps) {
+                val hostname = RegexPresets.hostnameForPreset(saveType.preset)
+
+                if (hostname != null) {
+                    item("header_regex_preset_apps") {
+                        Text(hostname + "\n" + stringResource(Res.string.always_enabled))
                     }
                 }
             }

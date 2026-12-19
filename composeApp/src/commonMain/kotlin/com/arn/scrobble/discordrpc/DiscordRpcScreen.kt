@@ -16,16 +16,21 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.arn.scrobble.BuildKonfig
+import com.arn.scrobble.api.AccountType
+import com.arn.scrobble.api.MetadataLookupEntity
 import com.arn.scrobble.icons.Icons
 import com.arn.scrobble.icons.ResetSettings
 import com.arn.scrobble.pref.DropdownPref
 import com.arn.scrobble.pref.MainPrefs
+import com.arn.scrobble.pref.MultiSelectDropdownPref
 import com.arn.scrobble.pref.SliderPref
 import com.arn.scrobble.pref.SwitchPref
 import com.arn.scrobble.ui.HighlighterOutputTransformation
+import com.arn.scrobble.ui.PanoOutlinedSecureTextField
 import com.arn.scrobble.ui.PanoOutlinedTextField
 import com.arn.scrobble.utils.PlatformStuff
 import com.arn.scrobble.utils.Stuff
@@ -34,24 +39,42 @@ import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
 import pano_scrobbler.composeapp.generated.resources.Res
 import pano_scrobbler.composeapp.generated.resources.album_art
-import pano_scrobbler.composeapp.generated.resources.album_art_now_playing
 import pano_scrobbler.composeapp.generated.resources.album_art_now_playing_desc
+import pano_scrobbler.composeapp.generated.resources.always_enabled
+import pano_scrobbler.composeapp.generated.resources.api_url
 import pano_scrobbler.composeapp.generated.resources.appwidget_show
+import pano_scrobbler.composeapp.generated.resources.art_upload_desc
+import pano_scrobbler.composeapp.generated.resources.art_upload_setup_needed
 import pano_scrobbler.composeapp.generated.resources.available_placeholders
 import pano_scrobbler.composeapp.generated.resources.button_url
+import pano_scrobbler.composeapp.generated.resources.choose_an_app
+import pano_scrobbler.composeapp.generated.resources.deezer
 import pano_scrobbler.composeapp.generated.resources.discord_app_name
 import pano_scrobbler.composeapp.generated.resources.discord_compact_view_line
+import pano_scrobbler.composeapp.generated.resources.discord_rpc_album_art_sources
 import pano_scrobbler.composeapp.generated.resources.enable
+import pano_scrobbler.composeapp.generated.resources.external_metadata
 import pano_scrobbler.composeapp.generated.resources.hide
+import pano_scrobbler.composeapp.generated.resources.is_turned_off
 import pano_scrobbler.composeapp.generated.resources.lastfm
+import pano_scrobbler.composeapp.generated.resources.lastfm_now_playing
 import pano_scrobbler.composeapp.generated.resources.librefm
 import pano_scrobbler.composeapp.generated.resources.line_n
 import pano_scrobbler.composeapp.generated.resources.listenbrainz
 import pano_scrobbler.composeapp.generated.resources.loved
+import pano_scrobbler.composeapp.generated.resources.media_player
+import pano_scrobbler.composeapp.generated.resources.media_player_art_url
+import pano_scrobbler.composeapp.generated.resources.not_found
+import pano_scrobbler.composeapp.generated.resources.nothing
+import pano_scrobbler.composeapp.generated.resources.pref_token_label
 import pano_scrobbler.composeapp.generated.resources.profile
 import pano_scrobbler.composeapp.generated.resources.reset
+import pano_scrobbler.composeapp.generated.resources.settings
 import pano_scrobbler.composeapp.generated.resources.show_paused_for
 import pano_scrobbler.composeapp.generated.resources.show_track_url
+import pano_scrobbler.composeapp.generated.resources.spotify
+import pano_scrobbler.composeapp.generated.resources.upload_to
+import pano_scrobbler.composeapp.generated.resources.zipline
 
 
 @Composable
@@ -64,6 +87,8 @@ fun DiscordRpcScreen(
     val line2Format = rememberTextFieldState(settings.line2Format)
     val line3Format = rememberTextFieldState(settings.line3Format)
     val nameFormat = rememberTextFieldState(settings.nameFormat)
+    val uploadApiUrl = rememberTextFieldState(settings.uploadApiUrl)
+    val uploadApiToken = rememberTextFieldState(settings.uploadApiToken)
     val buttonType by remember(settings.buttonType) {
         mutableStateOf(
             MainPrefs.DiscordRpcPrefs.ButtonType.entries.find { it.name == settings.buttonType }
@@ -79,6 +104,11 @@ fun DiscordRpcScreen(
             }
         )
     }
+    val accountTypes by PlatformStuff.mainPrefs.data.collectAsStateWithInitialValue {
+        it.scrobbleAccounts.map { it.type }.toSet()
+    }
+    val altMetadataSource by
+    PlatformStuff.mainPrefs.data.collectAsStateWithInitialValue { it.altMetadataSourceP }
 
     val tertiaryColor = MaterialTheme.colorScheme.tertiary
     val outputTransformation = remember {
@@ -88,18 +118,48 @@ fun DiscordRpcScreen(
         )
     }
 
+    val discordAndroidPackages by rememberSaveable {
+        mutableStateOf(
+            DiscordRpcPlatform.findDiscordRpcPackages()
+        )
+    }
+
+    val enabled =
+        settings.enabled && (PlatformStuff.isDesktop || discordAndroidPackages.isNotEmpty())
+
+    val ziplineSelected =
+        MainPrefs.DiscordRpcPrefs.AlbumArtSources.Upload in settings.albumArtSourcesP
+
     DisposableEffect(Unit) {
         onDispose {
             Stuff.appScope.launch {
-                PlatformStuff.mainPrefs.updateData {
-                    it.copy(
-                        discordRpc = it.discordRpc.copy(
+                PlatformStuff.mainPrefs.updateData { p ->
+                    val url = uploadApiUrl.text.trim().toString()
+                        .takeIf { Stuff.isValidUrl(it) }.orEmpty()
+                    val ziplineConfigured = url.isNotBlank() && uploadApiToken.text.isNotBlank()
+                    val sources = p.discordRpc.albumArtSourcesP
+                        .let {
+                            if (ziplineConfigured)
+                                it
+                            else
+                                it.filterNot { source ->
+                                    source == MainPrefs.DiscordRpcPrefs.AlbumArtSources.Upload
+                                }
+                        }
+                        .map { source -> source.name }
+                        .toSet()
+
+                    p.copy(
+                        discordRpc = p.discordRpc.copy(
                             line1Format = line1Format.text.trim().toString()
                                 .ifEmpty { defaultSettings.line1Format },
                             line2Format = line2Format.text.trim().toString()
                                 .ifEmpty { defaultSettings.line2Format },
                             line3Format = line3Format.text.trim().toString(), // line 3 can be empty
                             nameFormat = nameFormat.text.trim().toString(), // name can be empty
+                            uploadApiUrl = url,
+                            uploadApiToken = uploadApiToken.text.trim().toString(),
+                            albumArtSources = sources
                         )
                     )
                 }
@@ -111,9 +171,39 @@ fun DiscordRpcScreen(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier
     ) {
+        if (!PlatformStuff.isDesktop) {
+            if (discordAndroidPackages.size == 1 &&
+                Stuff.PACKAGE_DISCORD in discordAndroidPackages &&
+                settings.appId == Stuff.PACKAGE_DISCORD
+            ) {
+            } else {
+                DropdownPref(
+                    text = stringResource(Res.string.choose_an_app),
+                    selectedValue = settings.appId,
+                    values = discordAndroidPackages,
+                    toLabel = {
+                        if (discordAndroidPackages.isEmpty())
+                            stringResource(Res.string.not_found) + ": " + "Discord app"
+                        else if (it !in discordAndroidPackages)
+                            stringResource(Res.string.not_found) + ": " + it
+                        else
+                            it
+                    },
+                    copyToSave = {
+                        copy(
+                            discordRpc = settings.copy(appId = it)
+                        )
+                    },
+                    enabled = discordAndroidPackages.isNotEmpty(),
+                    isError = settings.appId !in discordAndroidPackages
+                )
+            }
+        }
+
         SwitchPref(
             text = stringResource(Res.string.enable),
             value = settings.enabled,
+            enabled = PlatformStuff.isDesktop || discordAndroidPackages.isNotEmpty(),
             copyToSave = {
                 copy(
                     discordRpc = settings.copy(enabled = it)
@@ -124,7 +214,7 @@ fun DiscordRpcScreen(
         SwitchPref(
             text = stringResource(Res.string.album_art),
             value = settings.albumArt,
-            enabled = settings.enabled,
+            enabled = enabled,
             copyToSave = {
                 copy(
                     discordRpc = settings.copy(albumArt = it)
@@ -132,22 +222,110 @@ fun DiscordRpcScreen(
             }
         )
 
-        SwitchPref(
-            text = stringResource(Res.string.album_art_now_playing),
-            summary = stringResource(Res.string.album_art_now_playing_desc),
-            value = settings.albumArtFromNowPlaying,
-            enabled = settings.enabled && settings.albumArt,
+        MultiSelectDropdownPref(
+            text = stringResource(Res.string.discord_rpc_album_art_sources),
+            checkedValues = (listOf(MainPrefs.DiscordRpcPrefs.AlbumArtSources.MediaPlayerUrl.name) +
+                    settings.albumArtSourcesP.map { it.name }).toSet(),
+            enabled = enabled && settings.albumArt,
+            values = remember {
+                MainPrefs.DiscordRpcPrefs.AlbumArtSources.entries.map { it.name }.toSet()
+            },
+            disabledItems = setOfNotNull(
+                MainPrefs.DiscordRpcPrefs.AlbumArtSources.MediaPlayerUrl.name,
+                if (altMetadataSource == null) MainPrefs.DiscordRpcPrefs.AlbumArtSources.AltMetadataSource.name else null,
+                if (AccountType.LASTFM !in accountTypes) MainPrefs.DiscordRpcPrefs.AlbumArtSources.LastfmNowPlaying.name else null,
+            ),
+            toLabel = {
+                when (it) {
+                    MainPrefs.DiscordRpcPrefs.AlbumArtSources.LastfmNowPlaying.name ->
+                        stringResource(Res.string.lastfm_now_playing)
+
+                    MainPrefs.DiscordRpcPrefs.AlbumArtSources.MediaPlayerUrl.name ->
+                        stringResource(Res.string.media_player)
+
+                    MainPrefs.DiscordRpcPrefs.AlbumArtSources.AltMetadataSource.name ->
+                        when (altMetadataSource) {
+                            MetadataLookupEntity.Source.spotify -> stringResource(Res.string.spotify)
+                            MetadataLookupEntity.Source.deezer -> stringResource(Res.string.deezer)
+                            else -> stringResource(Res.string.nothing)
+                        }
+
+                    MainPrefs.DiscordRpcPrefs.AlbumArtSources.Upload.name ->
+                        stringResource(Res.string.upload_to, stringResource(Res.string.zipline))
+
+                    else -> stringResource(Res.string.nothing)
+                }
+            },
+            toSupportingText = {
+                when (it) {
+                    MainPrefs.DiscordRpcPrefs.AlbumArtSources.LastfmNowPlaying.name ->
+                        stringResource(Res.string.album_art_now_playing_desc)
+
+                    MainPrefs.DiscordRpcPrefs.AlbumArtSources.MediaPlayerUrl.name ->
+                        stringResource(Res.string.media_player_art_url) + "\n" + stringResource(Res.string.always_enabled)
+
+                    MainPrefs.DiscordRpcPrefs.AlbumArtSources.AltMetadataSource.name -> {
+                        if (altMetadataSource == null)
+                            stringResource(
+                                Res.string.is_turned_off,
+                                stringResource(Res.string.spotify) + "/" + stringResource(Res.string.deezer),
+                                stringResource(Res.string.external_metadata)
+                            )
+                        else
+                            null
+                    }
+
+                    MainPrefs.DiscordRpcPrefs.AlbumArtSources.Upload.name ->
+                        stringResource(Res.string.art_upload_setup_needed)
+
+                    else -> null
+                }
+            },
+            canReorder = false,
             copyToSave = {
                 copy(
-                    discordRpc = settings.copy(albumArtFromNowPlaying = it)
+                    discordRpc = settings.copy(albumArtSources = it)
                 )
             }
         )
 
+        if (ziplineSelected) {
+            Text(
+                text = stringResource(Res.string.settings) + ": " + stringResource(Res.string.zipline) + " (Experimental)",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+            )
+            PanoOutlinedTextField(
+                state = uploadApiUrl,
+                label = { Text(stringResource(Res.string.api_url)) },
+                placeholder = { Text("https://my-instance.com/api/upload") },
+                isError = uploadApiUrl.text.trim().isEmpty(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+            )
+            PanoOutlinedSecureTextField(
+                state = uploadApiToken,
+                label = { Text(stringResource(Res.string.pref_token_label)) },
+                isError = uploadApiToken.text.trim().isEmpty(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+            )
+            Text(
+                stringResource(Res.string.art_upload_desc),
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+            )
+        }
+
         SwitchPref(
             text = stringResource(Res.string.show_track_url),
             value = settings.detailsUrl,
-            enabled = settings.enabled,
+            enabled = enabled,
             copyToSave = {
                 copy(
                     discordRpc = settings.copy(detailsUrl = it)
@@ -158,7 +336,7 @@ fun DiscordRpcScreen(
         SwitchPref(
             text = stringResource(Res.string.appwidget_show) + ": " + stringResource(Res.string.loved),
             value = settings.lovedState,
-            enabled = settings.enabled,
+            enabled = enabled,
             copyToSave = {
                 copy(
                     discordRpc = settings.copy(lovedState = it)
@@ -196,7 +374,7 @@ fun DiscordRpcScreen(
                     )
                 }
             },
-            enabled = settings.enabled,
+            enabled = enabled,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
@@ -221,7 +399,7 @@ fun DiscordRpcScreen(
                     )
                 }
             },
-            enabled = settings.enabled,
+            enabled = enabled,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
@@ -245,7 +423,7 @@ fun DiscordRpcScreen(
                     )
                 }
             },
-            enabled = settings.enabled,
+            enabled = enabled,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
@@ -269,7 +447,7 @@ fun DiscordRpcScreen(
                     )
                 }
             },
-            enabled = settings.enabled,
+            enabled = enabled,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
@@ -293,13 +471,20 @@ fun DiscordRpcScreen(
                     )
                 )
             },
-            enabled = settings.enabled,
+            enabled = enabled,
         )
 
         DropdownPref(
             text = stringResource(Res.string.button_url),
             selectedValue = buttonType,
-            values = MainPrefs.DiscordRpcPrefs.ButtonType.entries,
+            values = MainPrefs.DiscordRpcPrefs.ButtonType.entries.filter {
+                when (it) {
+                    MainPrefs.DiscordRpcPrefs.ButtonType.LASTFM_PROFILE -> AccountType.LASTFM in accountTypes
+                    MainPrefs.DiscordRpcPrefs.ButtonType.LISTENBRAINZ_PROFILE -> AccountType.LISTENBRAINZ in accountTypes
+                    MainPrefs.DiscordRpcPrefs.ButtonType.LIBREFM_PROFILE -> AccountType.LIBREFM in accountTypes
+                    else -> true
+                } || it == buttonType
+            },
             toLabel = {
                 when (it) {
                     MainPrefs.DiscordRpcPrefs.ButtonType.PANO_SCROBBLER -> BuildKonfig.APP_NAME
@@ -323,13 +508,13 @@ fun DiscordRpcScreen(
                     )
                 )
             },
-            enabled = settings.enabled,
+            enabled = enabled,
         )
 
         SliderPref(
             text = stringResource(Res.string.show_paused_for),
             value = settings.showPausedForSecs.toFloat(),
-            enabled = settings.enabled,
+            enabled = enabled,
             min = 0,
             max = 600,
             default = defaultSettings.showPausedForSecs,

@@ -72,15 +72,12 @@ import com.arn.scrobble.utils.Stuff.collectAsStateWithInitialValue
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
 import pano_scrobbler.composeapp.generated.resources.Res
-import pano_scrobbler.composeapp.generated.resources.alpha_notice
 import pano_scrobbler.composeapp.generated.resources.appwidget_alpha
 import pano_scrobbler.composeapp.generated.resources.auto
 import pano_scrobbler.composeapp.generated.resources.base_theme
 import pano_scrobbler.composeapp.generated.resources.black
-import pano_scrobbler.composeapp.generated.resources.blur
-import pano_scrobbler.composeapp.generated.resources.blur_main_window
 import pano_scrobbler.composeapp.generated.resources.blur_notice
-import pano_scrobbler.composeapp.generated.resources.blur_sub_window
+import pano_scrobbler.composeapp.generated.resources.blur_window
 import pano_scrobbler.composeapp.generated.resources.cancel
 import pano_scrobbler.composeapp.generated.resources.color_style
 import pano_scrobbler.composeapp.generated.resources.contrast
@@ -88,7 +85,6 @@ import pano_scrobbler.composeapp.generated.resources.custom
 import pano_scrobbler.composeapp.generated.resources.custom_hex_hint
 import pano_scrobbler.composeapp.generated.resources.custom_hex_title
 import pano_scrobbler.composeapp.generated.resources.dark
-import pano_scrobbler.composeapp.generated.resources.experimental
 import pano_scrobbler.composeapp.generated.resources.high
 import pano_scrobbler.composeapp.generated.resources.invalid_hex
 import pano_scrobbler.composeapp.generated.resources.light
@@ -97,6 +93,7 @@ import pano_scrobbler.composeapp.generated.resources.medium
 import pano_scrobbler.composeapp.generated.resources.ok
 import pano_scrobbler.composeapp.generated.resources.palette_cmf
 import pano_scrobbler.composeapp.generated.resources.palette_expressive
+import pano_scrobbler.composeapp.generated.resources.palette_monochrome
 import pano_scrobbler.composeapp.generated.resources.palette_tonal_spot
 import pano_scrobbler.composeapp.generated.resources.palette_vibrant
 import pano_scrobbler.composeapp.generated.resources.pref_themes
@@ -137,6 +134,8 @@ fun ThemeChooserScreen(
             listOf(ContrastMode.LOW, ContrastMode.MEDIUM, ContrastMode.HIGH, ContrastMode.WHITE)
         }
     }
+
+    val colorsEnabled = isLicenseValid && themeStyle != PaletteStyle.Monochrome.name
 
     val previewColors =
         remember(themeAttributes.isDark, themeAttributes.style, themeAttributes.contrastMode) {
@@ -363,7 +362,7 @@ fun ThemeChooserScreen(
                     custom = false,
                 )
             },
-            enabled = isLicenseValid,
+            enabled = colorsEnabled,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp)
@@ -389,7 +388,7 @@ fun ThemeChooserScreen(
                             custom = false,
                         )
                     },
-                    enabled = isLicenseValid,
+                    enabled = colorsEnabled,
                     useOutlined = themeAttributes.useOutlinedStyle,
                 )
             }
@@ -408,7 +407,7 @@ fun ThemeChooserScreen(
                             )
                         }
                     },
-                    enabled = isLicenseValid,
+                    enabled = colorsEnabled,
                     useOutlined = themeAttributes.useOutlinedStyle,
                 )
             }
@@ -428,7 +427,7 @@ fun ThemeChooserScreen(
                         ThemeUtils.randomizeHue()
                     }
                 },
-                enabled = isLicenseValid,
+                enabled = colorsEnabled,
                 useOutlined = themeAttributes.useOutlinedStyle,
             )
 
@@ -439,7 +438,7 @@ fun ThemeChooserScreen(
                 onCheckedChange = {
                     showCustomHexDialog = true
                 },
-                enabled = isLicenseValid,
+                enabled = colorsEnabled,
                 useOutlined = themeAttributes.useOutlinedStyle,
                 colorPreview = if (custom && customHex.isNotBlank()) ThemeUtils.parseHexColor(customHex) else null,
             )
@@ -525,16 +524,16 @@ fun ThemeChooserScreen(
             )
         }
 
-        if (enableExperimental && !PlatformStuff.isTv) {
+        if (!PlatformStuff.isTv) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Start)
             ) {
-                Text(
-                    text = "ⓘ " + stringResource(Res.string.experimental) + ":",
-                    modifier = Modifier
-                        .padding(horizontal = 16.dp)
-                )
+//                Text(
+//                    text = stringResource(Res.string.experimental) + ":",
+//                    modifier = Modifier
+//                        .padding(horizontal = 16.dp)
+//                )
 
                 if (PlatformStuff.supportsBlur) {
                     Row(
@@ -544,13 +543,13 @@ fun ThemeChooserScreen(
 //                            .fillMaxWidth()
                             .padding(horizontal = 16.dp)
                     ) {
-                        Text(
-                            text = stringResource(Res.string.blur),
-                            style = MaterialTheme.typography.bodyLarge,
-                        )
+//                        Text(
+//                            text = stringResource(Res.string.blur),
+//                            style = MaterialTheme.typography.bodyLarge,
+//                        )
 
                         LabeledCheckbox(
-                            text = stringResource(Res.string.blur_main_window),
+                            text = stringResource(Res.string.blur_window),
                             checked = themeAttributes.blurMainWindow,
                             enabled = isLicenseValid,
                             maxLines = 1,
@@ -564,21 +563,6 @@ fun ThemeChooserScreen(
                                         else
                                             themeAlpha
                                     )
-                                }
-                            },
-                            modifier = Modifier
-                                .width(IntrinsicSize.Max)
-                        )
-
-                        LabeledCheckbox(
-                            text = stringResource(Res.string.blur_sub_window),
-                            checked = themeAttributes.blurSubWindow,
-                            enabled = isLicenseValid,
-                            maxLines = 1,
-                            onCheckedChange = {
-                                val newState = !themeAttributes.blurSubWindow
-                                save {
-                                    copy(themeBlurSubWindow = newState)
                                 }
                             },
                             modifier = Modifier
@@ -600,13 +584,13 @@ fun ThemeChooserScreen(
                     default = null,
                     min = (MainPrefs.PREF_MIN_ALPHA * 100).toInt(),
                     max = (MainPrefs.PREF_MAX_ALPHA * 100).toInt(),
-                    increments = 5,
+                    increments = 1,
                     stringRepresentation = { "$it%" },
                     enabled = isLicenseValid,
                 )
 
                 Text(
-                    text = stringResource(Res.string.alpha_notice) + "\n" + stringResource(Res.string.blur_notice),
+                    text = stringResource(Res.string.blur_notice),
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier
                         .padding(horizontal = 16.dp)
@@ -642,6 +626,7 @@ private fun PaletteStyle.Label() {
         PaletteStyle.TonalSpot -> Text(stringResource(Res.string.palette_tonal_spot))
         PaletteStyle.Expressive -> Text(stringResource(Res.string.palette_expressive))
         PaletteStyle.Vibrant -> Text(stringResource(Res.string.palette_vibrant))
+        PaletteStyle.Monochrome -> Text(stringResource(Res.string.palette_monochrome))
         PaletteStyle.Cmf -> Text(stringResource(Res.string.palette_cmf))
     }
 }

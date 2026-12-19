@@ -2,6 +2,9 @@ package com.arn.scrobble.media
 
 import android.graphics.Bitmap
 import android.media.MediaMetadata
+import android.media.Rating
+import androidx.core.net.toUri
+import com.arn.scrobble.api.listenbrainz.ListenBrainzMbidResolver
 import com.arn.scrobble.utils.MetadataUtils
 import com.arn.scrobble.utils.PlatformStuff
 import com.arn.scrobble.utils.Stuff
@@ -19,10 +22,22 @@ actual fun transformMediaMetadata(
     var album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM)?.trim() ?: ""
     var title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim() ?: ""
     val trackNumber = metadata.getLong(MediaMetadata.METADATA_KEY_TRACK_NUMBER).toInt()
-//    val artUrl = metadata.getString(MediaMetadata.METADATA_KEY_ART_URI)?.trim() ?: ""
+    val userRating = metadata.getRating(MediaMetadata.METADATA_KEY_USER_RATING)
     var durationMillis = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION)
     if (durationMillis < -1 || trackInfo.appId in Stuff.IGNORE_DURATION)
         durationMillis = -1
+
+    val extraTags = mutableMapOf<String, String>()
+
+    metadata.keySet()
+        .filter {
+            it in ListenBrainzMbidResolver.MUSICBRAINZ_KEY_SET
+        }
+        .forEach { key ->
+            metadata.getString(key)?.ifEmpty { null }?.let { value ->
+                extraTags[key] = value
+            }
+        }
 
 //    metadata.getLong(Stuff.METADATA_KEY_YOUTUBE_WIDTH).takeIf { it != 0L }
 //        ?.let { extrasMap[Stuff.METADATA_KEY_YOUTUBE_WIDTH] = it.toString() }
@@ -148,8 +163,16 @@ actual fun transformMediaMetadata(
 //                    youtubeHeight > 0 && youtubeWidth > 0 && youtubeHeight == youtubeWidth
 //            )
 
-    val artUrl = metadata.getString(MediaMetadata.METADATA_KEY_ART_URI)?.trim()
-        ?.takeIf { it.startsWith("http") || it.startsWith("file:") || it.startsWith("content:") }
+    val artUrl = arrayOf(
+        SPOTIFY_ART_HTTPS_URI,
+        MediaMetadata.METADATA_KEY_ART_URI,
+        MediaMetadata.METADATA_KEY_ALBUM_ART_URI,
+        MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI,
+    ).firstNotNullOfOrNull { key ->
+        metadata.getString(key)?.trim()?.let(::toRemoteImageUrl)
+    }
+        ?: metadata.getString(MediaMetadata.METADATA_KEY_ART_URI)?.trim()
+            ?.takeIf { it.startsWith("http") || it.startsWith("file:") || it.startsWith("content:") }
         ?: metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)?.trim()
             ?.takeIf { it.startsWith("http") || it.startsWith("file:") || it.startsWith("content:") }
         ?: metadata.description?.iconUri?.toString()?.trim()
@@ -172,6 +195,8 @@ actual fun transformMediaMetadata(
         duration = durationMillis,
         artUrl = artUrl,
         normalizedUrlHost = null,
+        userRating = userRating?.toFloat(),
+        extraTags = extraTags
     )
 
     return metadataInfo to ignoreScrobble
@@ -189,4 +214,41 @@ private fun saveBitmapToCache(bitmap: Bitmap): String? = runCatching {
     file.toURI().toString()
 }.getOrNull()
 
+/**
+ * from bl4zee1g's fork
+ * Accepts https urls, and unwraps content:// urls from image proxy providers
+ * that carry the original location in the _HOST_ and _PROTOCOL_ query params,
+ * like content://com.soundcloud.android.imageProvider/a/b.jpg?_HOST_=i1.sndcdn.com&_PROTOCOL_=https
+ */
+
+private fun toRemoteImageUrl(uriString: String): String? {
+    if (uriString.startsWith("https://")) return uriString
+
+    val uri = uriString.toUri()
+    if (uri.scheme != "content") return null
+
+    val host = uri.getQueryParameter("_HOST_")?.takeIf { it.isNotEmpty() } ?: return null
+    if (uri.getQueryParameter("_PROTOCOL_") != "https") return null
+
+    return "https://$host${uri.encodedPath.orEmpty()}"
+}
+
+private fun Rating.toFloat(): Float? {
+    if (!isRated) return 0f
+
+    return when (ratingStyle) {
+        Rating.RATING_THUMB_UP_DOWN -> if (isThumbUp) 1f else 0f
+        Rating.RATING_HEART -> if (hasHeart()) 1f else 0f
+
+        // these can be -1 if unrated
+        Rating.RATING_3_STARS -> starRating / 3f
+        Rating.RATING_4_STARS -> starRating / 4f
+        Rating.RATING_5_STARS -> starRating / 5f
+        Rating.RATING_PERCENTAGE -> percentRating / 100f
+
+        else -> null
+    }
+}
+
 private const val METADATA_KEY_ADVERTISEMENT = "android.media.metadata.ADVERTISEMENT"
+private const val SPOTIFY_ART_HTTPS_URI = "com.spotify.music.extra.ART_HTTPS_URI"
