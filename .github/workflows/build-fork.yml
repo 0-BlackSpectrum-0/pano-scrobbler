@@ -119,11 +119,16 @@ jobs:
           gh run download "$RUN_ID" -R "kawaiiDango/pano-native-components" -n "libs-windows-x64" -D desktopApp/resources/windows-x64
 
       - name: Download WebView2Loader.dll
-        shell: bash
+        shell: pwsh
         run: |
-          curl -fL -o webview2.zip "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2"
-          unzip -q -o -j webview2.zip "runtimes/win-x64/native/WebView2Loader.dll" -d desktopApp/resources/windows-x64
-          rm -f webview2.zip
+          $ErrorActionPreference = 'Stop'
+          $dest = "desktopApp/resources/windows-x64"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2" -OutFile webview2.zip
+          Expand-Archive -Path webview2.zip -DestinationPath webview2_extracted -Force
+          Copy-Item "webview2_extracted/runtimes/win-x64/native/WebView2Loader.dll" -Destination $dest -Force
+          if (-not (Test-Path "$dest/WebView2Loader.dll")) { throw "WebView2Loader.dll was not extracted" }
+          Remove-Item webview2.zip, webview2_extracted -Recurse -Force
 
       - name: Install Inno Setup
         shell: bash
